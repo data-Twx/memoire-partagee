@@ -1,5 +1,7 @@
 # Mémoire partagée MCP — mémoire long terme compressée pour agents
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
+
 Une **vraie mémoire long terme partagée** entre sessions et agents OpenCode (et tout client MCP) : un **serveur MCP** (`stdio` ou Streamable HTTP) + une **base SQLite locale** dont chaque entrée est **compressée au maximum**.
 
 - **Zéro clé API**, zéro service externe, zéro réseau : tout tourne en local.
