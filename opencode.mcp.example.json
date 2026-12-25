@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "memoire-partagee": {
+      "type": "local",
+      "command": [
+        "/home/datatwix/devellopement/promptmanager/memoire_mcp/.venv/bin/python",
+        "/home/datatwix/devellopement/promptmanager/memoire_mcp/mcp_server.py",
+        "--db",
+        "/home/datatwix/.local/share/opencode/memoire_partagee.db"
+      ],
+      "enabled": true
+    }
+  }
+}
