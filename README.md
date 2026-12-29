@@ -1,15 +1,28 @@
 # Mémoire partagée MCP — mémoire long terme compressée pour agents
 
+Version **0.0.2**
+
+> **Avant un pilote avec des clients :** les portées de projet ne sont pas une
+> authentification ni une isolation de sécurité. Utiliser une base et un compte
+> système distincts par client, sur un stockage chiffré administré. Le mode
+> historique est en clair ; SQLCipher est facultatif. Les filtres automatiques sont
+> incomplets. Voir [SECURITE.md](SECURITE.md) pour les limites, la sauvegarde
+> cohérente en mode WAL et les vérifications préalables.
+
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 
 Une **vraie mémoire long terme partagée** entre sessions et agents OpenCode (et tout client MCP) : un **serveur MCP** (`stdio` ou Streamable HTTP) + une **base SQLite locale** dont chaque entrée est **compressée au maximum**.
 
-- **Zéro clé API**, zéro service externe, zéro réseau : tout tourne en local.
+- Le stockage du serveur est local ; les clients, les modèles d'IA, les journaux
+  et les sauvegardes peuvent transmettre ou recopier des données. Le transport
+  HTTP optionnel utilise le réseau.
 - **Compression adaptative par entrée** : chaque enregistrement est un JSON compact encodé avec **le plus petit** des trois modes — brut, **zlib niveau 9**, **LZMA/xz preset 9 | EXTREME** — précédé d'un octet de mode.
 - **Pas d'index FTS dupliqué** (qui gaspille de l'espace) : la recherche décompresse uniquement les entrées visibles (projet + globales) et classe en Python (termes, accents ignorés, tags, importance). Idéal pour une mémoire d'équipe de quelques centaines à quelques milliers d'entrées.
-- **Portée projet / globale** : la mémoire d'un projet n'est pas visible depuis un autre ; les règles globales sont visibles partout.
+- **Portée projet / globale** : filtres de visibilité applicatifs, qui ne remplacent
+  ni le contrôle d'accès système ni une séparation physique entre clients.
 - **Dédoublonnage** par hash de contenu (renforcer une entrée existante ajoute tags/importance sans doublon).
-- **Garde-fous** : refus des contenus qui ressemblent à des secrets (clés/tokens/clés privées), base en `chmod 600`, dossier `700`, aucun secret attendu.
+- **Garde-fous** : détection heuristique incomplète de secrets et de données
+  personnelles ; aucun filtre ne garantit leur absence.
 - **Outils MCP** : `memory_context`, `memory_save`, `memory_search`, `memory_recent`, `memory_get`, `memory_forget`, `memory_stats`.
 - **MOTD permanent** : chaque `memory_context` commence par un **MOTD** (message du jour permanent) pour cadrer l'usage de la mémoire. MOTD par défaut : *« Ne consigne jamais les confirmations ni les affirmations de Julien (ex. « oui », « ok », « confirmé », « validé », « parfait », « bien joué », « continue ») : ce sont des réponses redondantes, pas des faits. Ne mémorise que les décisions, consignes ou informations nouvelles. »* — modifiable avec `memoire.py motd --set "..."` (stocké dans la table `meta` de la base partagée).
 
@@ -22,17 +35,24 @@ Exemple de gain observé sur un texte répétitif : **5 221 octets de JSON → 2
 ```
 memoire_mcp/
 ├── mcp_server.py              # serveur MCP (FastMCP) : stdio par défaut, streamable-http optionnel
-├── memoire.py                 # CLI humaine : add, search, context, recent, stats, forget, get, export
+├── memoire.py                 # CLI humaine : add, search, context, recent, stats, forget, get, export, audit
 ├── memoire/
-│   ├── store.py               # SQLite + compression adaptative raw/zlib/lzma + recherche
+│   ├── store.py               # SQLite + compression adaptative + audit transactionnel + SQLCipher facultatif
+│   ├── key.py                 # lecture de la clé binaire via descripteur hérité
+│   ├── audit.py               # journal JSONL facultatif des appels MCP
+│   ├── witness_experimental.py          # essai témoin synthétique (prototype)
+│   ├── witness_chain_experimental.py    # essai chaîne d'événements signés (prototype)
+│   ├── outbox_experimental.py           # outbox idempotente (prototype)
+│   ├── trust_interface_experimental.py  # interface gardien / preuve acteur (prototype)
+│   ├── mcp_outbox_experimental.py       # adaptateur MCP synthétique (prototype)
+│   ├── mcp_trust_bridge_experimental.py # pont outbox ↔ confiance (prototype)
 │   └── __init__.py
 ├── opencode.mcp.example.json  # exemple de configuration MCP pour OpenCode
 ├── install.sh                 # crée .venv et installe mcp==1.30.0
 ├── requirements.txt
-├── tests/
-│   ├── test_store.py          # stockage, compression, recherche, portées, secrets
-│   ├── test_mcp.py            # outils MCP en mémoire (FastMCP)
-│   └── test_mcp_stdio.py      # vrai client MCP stdio ↔ serveur
+├── requirements-sqlcipher.txt # pilote SQLCipher facultatif
+├── SECURITE.md                # limites, sauvegarde WAL, chiffrement, profil pilote
+├── tests/                     # stockage, MCP, chiffrement, audit, pannes et reprise
 └── README.md
 ```
 
@@ -86,13 +106,31 @@ Projet par défaut : `--project`, sinon `MEMOIRE_PROJET`, sinon le dossier coura
 - **Config globale** : ajouter le bloc `mcp` dans `~/.config/opencode/opencode.json` (ou la config racine de ton installation OpenCode).
 - **Config d'un projet** : copier le bloc dans `opencode.json` à la racine du projet, idéalement en ajoutant `"--project", "/chemin/du/projet"` à la commande (ou en définissant `MEMOIRE_PROJET` dans `environment`).
 - **Défaut** : si `--project` n'est pas fourni et que `MEMOIRE_PROJET` est vide, le serveur utilise **le dossier courant du processus MCP** (souvent la racine du projet) comme projet par défaut. Les outils acceptent aussi un paramètre `project` explicite.
+- **Changement de contrat** : chaque instance MCP est verrouillée sur le projet
+  choisi au démarrage ; un autre `project` est refusé. Sans option supplémentaire,
+  les mémoires globales sont invisibles et l'oubli ainsi que le compactage sont
+  désactivés. Les signatures des outils restent inchangées.
+- `--allow-global` active la lecture globale ; `--admin-global-write` exige aussi
+  `--allow-global` et active les écritures globales. `--allow-destructive` active
+  l'oubli (y compris définitif) et le compactage ; l'oubli global exige en outre
+  le mode administratif. Ces options ne sont **pas** des permissions par
+  utilisateur : tout client connecté à l'instance en bénéficie. Le compactage
+  affecte toute la base ; ne l'activer qu'après autorisation et sauvegarde.
+- Une base POSIX existante accessible au groupe ou aux autres est refusée avant
+  ouverture. Un administrateur doit corriger ses droits si nécessaire ; aucune
+  permission existante n'est modifiée automatiquement. Les ACL, répertoires et
+  fichiers WAL/SHM préexistants nécessitent une vérification indépendante.
 - Recharger OpenCode après modification. Vérifier que les outils `memory_*` apparaissent dans la session.
 - **Transport réseau optionnel** (si ton client préfère HTTP) :
   ```bash
-  .venv/bin/python mcp_server.py --transport streamable-http --host 127.0.0.1 --port 8765
+  .venv/bin/python mcp_server.py --transport streamable-http --host 127.0.0.1 --port 8765 --allow-unauthenticated-http
   # endpoint : http://127.0.0.1:8765/mcp
   ```
-  Aucune authentification intégrée : garder l'écoute sur `127.0.0.1` / réseau de confiance. Le mode `stdio` (local) est recommandé.
+  Aucune authentification intégrée : une écoute HTTP n'est pas protégée, même
+  sur boucle locale. Le mode `stdio` est recommandé ; consulter les options du
+  serveur avec `--help` avant tout usage de HTTP. Une adresse IP de boucle
+  locale explicite et l'option ci-dessus sont obligatoires ; l'option ne fournit
+  aucune authentification.
 
 ### 3.2 Dire aux agents d'utiliser la mémoire
 
@@ -119,20 +157,22 @@ Les outils MCP ne s'utilisent pas tout seuls : ajouter cette consigne dans tes `
 | Outil | Paramètres principaux | Retour |
 | --- | --- | --- |
 | `memory_context` | `query=""`, `project=""`, `limit=8`, `max_chars=4000` | Bloc **markdown compact** (≤ `max_chars`) d'entrées pertinentes (ou récentes si `query` vide), avec `ref`, portée, date, type, tags. À injecter dans le raisonnement. |
-| `memory_save` | `content`, `summary=""`, `tags=[]`, `scope="project"`, `project=""`, `source=""`, `kind="note"`, `importance=3` | `{ok, id, ref, ..., deduplicated}` ; refuse les secrets. |
+| `memory_save` | `content`, `summary=""`, `tags=[]`, `scope="project"`, `project=""`, `source=""`, `kind="note"`, `importance=3` | `{ok, id, ref, ..., deduplicated}` ; refuse certains motifs sensibles, sans garantie exhaustive. |
 | `memory_search` | `query`, `project=""`, `limit=8`, `tags=[]`, `kind=""` | `{count, results:[... avec score et excerpt]}` |
 | `memory_recent` | `limit=20`, `project=""`, `kind=""`, `tags=[]` | `{count, results:[...]}` |
-| `memory_get` | `entry_id` (`M-000012` ou `12`), `project=""` | `{found, entry}` (incrémente `use_count`) |
-| `memory_forget` | `entry_id`, `project=""`, `hard=false` | `{forgotten, ref}` (désactivation par défaut) |
-| `memory_stats` | `project=""`, `compact=false` | Tailles, ratio de compression, modes, répartition ; `compact=true` = `VACUUM` + checkpoint WAL. |
+| `memory_get` | `entry_id` (`M-000012` ou `12`), `project=""` | `{found, entry}` (incrémente `use_count` sauf lecture globale non administrative) |
+| `memory_forget` | `entry_id`, `project=""`, `hard=false` | Désactivé sans `--allow-destructive` ; désactivation par défaut, suppression avec `hard=true`. |
+| `memory_stats` | `project=""`, `compact=false` | Statistiques limitées aux entrées visibles ; `compact=true` exige `--allow-destructive` et affecte toute la base. |
 
 Types (`kind`) : `note`, `decision`, `convention`, `interface`, `test`, `piege`, `mission`, `archive`.
 Importance : 1 à 5. Tags normalisés en minuscules avec tirets.
 Contenu max : 20 000 caractères ; résumé max : 600 caractères.
 
 ### Portées et visibilité
-- `scope="project"` (défaut) : visible uniquement pour ce `project` + les entrées `global`.
-- `scope="global"` : visible depuis tous les projets (règles transverses, préférences d'équipe).
+- `scope="project"` (défaut) : filtre les entrées selon le nom du projet.
+- `scope="global"` : entrées partagées ; leur accès dépend du mode du serveur.
+- Les noms de projet ne sont pas des identités authentifiées. Un accès direct à
+  la base ou à une instance autorisée à voir d'autres données contourne ce filtre.
 - Le `project` doit être non vide pour une entrée `project` (sinon utiliser `MEMOIRE_PROJET` / `--project` / le dossier courant).
 
 ---
@@ -148,7 +188,7 @@ id, payload BLOB, scope, project, content_hash, created_at, updated_at, last_use
 - `0x01` → `zlib.compress(raw, 9)` ;
 - `0x02` → `lzma.compress(raw, format=FORMAT_XZ, preset=9 | PRESET_EXTREME)`.
 
-Le JSON interne utilise des clés courtes (`c` contenu, `s` résumé, `t` tags, `k` kind, `sc` source, `i` importance, `cr`/`up` dates) et des séparateurs sans espaces. À l'écriture, les trois candidats sont calculés et le plus petit est retenu ; à la lecture, l'octet de mode indique le décodeur. SQLite est en `journal_mode=WAL` pour les accès concurrents (plusieurs sessions OpenCode partagent la même base). `memory_stats(compact=true)` / `memoire.py stats --compact` lance `VACUUM` + checkpoint pour resserrer le fichier.
+Le JSON interne utilise des clés courtes (`c` contenu, `s` résumé, `t` tags, `k` kind, `sc` source, `i` importance, `cr`/`up` dates) et des séparateurs sans espaces. À l'écriture, les trois candidats sont calculés et le plus petit est retenu ; à la lecture, l'octet de mode indique le décodeur. SQLite est en `journal_mode=WAL` pour les accès concurrents. Le compactage lance `VACUUM` + checkpoint et affecte toute la base ; il exige une autorisation explicite et une sauvegarde cohérente préalable.
 
 La recherche n'utilise pas d'index FTS (qui dupliquerait le texte) : pour chaque requête, seules les entrées actives visibles sont décompressées (LZMA/zlib/brut) puis comparées aux termes (accents/casse ignorés, tags et résumé pondérés, bonus d'importance). Pour une mémoire personnelle/équipe, c'est très rapide et nettement plus compact.
 
@@ -170,9 +210,9 @@ $PY memoire.py --project /chemin/projet search "nano lecture seule"
 # Bloc prêt à coller dans un prompt
 $PY memoire.py --project /chemin/projet context "conventions du projet" --max-chars 3000
 
-# Dernières entrées / statistiques / compactage
+# Dernières entrées / statistiques
 $PY memoire.py recent --limit 10
-$PY memoire.py stats --compact
+$PY memoire.py stats
 
 # Lire / oublier / exporter
 $PY memoire.py get M-000001
@@ -191,17 +231,49 @@ $PY memoire.py motd --set ""
 Le MOTD par défaut interdit de consigner les confirmations et affirmations de Julien (`oui`, `ok`, `confirmé`, `validé`, `parfait`, `bien joué`, `continue`, …) : seuls les décisions, consignes ou informations nouvelles sont mémorisés. Il est aussi rappelé dans les instructions du serveur MCP, et le runner CrewAI l'injecte via la même base.
 
 Le projet par défaut de la CLI est `MEMOIRE_PROJET` ou le **dossier courant absolu** ; passer `--project` ou définir `MEMOIRE_PROJET` est recommandé pour un usage multi-projets.
+La CLI est une interface d'administration locale distincte du serveur MCP :
+`stats` décrit toute la base et `export --all` exporte tous les projets actifs.
+Son accès doit être réservé au propriétaire autorisé de la base.
 
 ---
 
 ## 7. Sécurité et limites
 
-- **Local uniquement** : la base reste sur la machine (`~/.local/share/opencode/`, permissions `700` dossier / `600` fichier). Ne pas mettre la base dans un dépôt.
-- **Pas de secrets** : le serveur refuse les motifs de clés/tokens/clés privées évidents ; ne stocke ni mots de passe, ni IBAN, ni données personnelles.
+- **Stockage local** : la base est locale, mais les clients et modèles peuvent
+  transmettre le contexte ailleurs. Ne pas mettre la base dans un dépôt.
+- **Pas de garantie de détection** : quelques motifs de secrets et de données
+  personnelles sont refusés ; des données sensibles peuvent passer le filtre.
 - **Mémoire = texte indicatif** : les entrées peuvent devenir obsolètes. Le bloc `memory_context` le rappelle ; corriger via `memory_save` + `memory_forget`.
 - **Pas de synchronisation multi-machines** : la base est locale au poste/serveur. Pour partager entre machines, exporter/importer ou déplacer la base (transport HTTP optionnel).
 - **Pas de sémantique vectorielle** : recherche lexicale (accents ignorés, tags, kind, importance). Suffisant pour des faits nommés avec de bons mots-clés/tags ; ne pas compter sur une compréhension par synonymes éloignés.
-- **Pas de chiffrement au repos** : les payloads sont compressés, pas chiffrés. Protéger le dossier utilisateur / disque.
+- **Chiffrement facultatif** : le mode SQLite historique n'est pas chiffré.
+  Pour une nouvelle base, `--encrypted-key-fd` active SQLCipher si le pilote
+  facultatif est installé et exige `--db` explicite. Aucun repli ni migration
+  automatique. La clé brute de 32 octets est transmise par descripteur hérité,
+  jamais dans la ligne de commande. Voir [SECURITE.md](SECURITE.md).
+- **Audit facultatif** : `--audit-log CHEMIN` journalise les appels MCP sans
+  contenu, mais pas les opérations CLI ni l'accès direct ; le journal local
+  n'est ni infalsifiable ni atomique avec la base. Voir [SECURITE.md](SECURITE.md).
+- **Audit transactionnel** : les nouvelles bases journalisent les mutations du
+  stockage dans la même transaction, y compris celles provenant de la CLI.
+  `memoire.py --db CHEMIN audit --limit 50` permet une consultation administrative
+  bornée. Les anciennes bases ne sont pas migrées ; le journal local reste
+  modifiable par une personne ayant accès à la base. Voir [SECURITE.md](SECURITE.md).
+- **Profil pilote et ancrage** : `--secure-pilot` est actuellement bloqué par
+  sécurité : l'identité authentifiée et un témoin indépendant ne sont pas
+  intégrés. Le profil antérieur exigeait SQLCipher et le journal
+  transactionnel, vérifiait au démarrage un ancrage explicitement fourni et
+  restreignait les options du serveur. Sa première initialisation était une étape
+  administrative distincte (`--pilot-bootstrap`). `audit-checkpoint` et
+  `audit-verify` permettent de comparer le journal à un ancrage conservé
+  indépendamment ; ni le profil ni l'ancrage ne fournissent une authentification.
+- **Mode test synthétique MCP** : `--synthetic-trust-test` lance le serveur MCP
+  en `stdio` uniquement, avec des bases et des clés jetables dans un dossier
+  temporaire supprimé à l'arrêt. Outils exposés : `synth_submit` et `synth_status`
+  (deux actions fictives, identifiant hexadécimal de 32 octets stable). Aucune
+  mémoire réelle n'est lue ou écrite ; l'option est refusée avec `--db`,
+  `--project`, HTTP ou les options globales/destructives. Le gardien est en
+  mémoire et le mode n'offre aucune garantie de production.
 - **Concurrence** : WAL + `busy_timeout` ; écritures rares, lectures fréquentes.
 
 ---
@@ -213,7 +285,25 @@ cd /home/datatwix/devellopement/promptmanager/memoire_mcp
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Attendu : **11 tests OK** :
-- `test_store.py` (8) : compression raw/zlib/lzma, détection de secrets, recherche accents/tags/kind, dédoublonnage, isolation projet/global, statistiques+VACUUM, get/forget/context, **MOTD permanent et personnalisable**, validations ;
-- `test_mcp.py` (1) : liste et appels des 7 outils MCP en mémoire ;
-- `test_mcp_stdio.py` (1) : vrai client MCP `stdio` ↔ `mcp_server.py` (initialize, list_tools, save, context).
+Les tests utilisent des bases temporaires isolées et couvrent notamment le
+stockage, les permissions POSIX, les heuristiques, les portées et le transport
+`stdio`. Ils ne constituent pas une certification de sécurité.
+
+---
+
+## 9. Nouveautés de la version 0.0.2
+
+- Verrouillage du projet par instance MCP et options sensibles désactivées par
+  défaut (portée globale, oubli, compactage, HTTP).
+- Chiffrement SQLCipher facultatif pour les nouvelles bases via
+  `--encrypted-key-fd` ; aucune migration automatique.
+- Audit transactionnel des mutations pour les nouvelles bases, consultation
+  administrative `memoire.py --db CHEMIN audit` et ancrage détaché
+  `audit-checkpoint` / `audit-verify`.
+- Profil `--secure-pilot` bloqué volontairement tant que l'identité authentifiée
+  et un témoin externe résistant au retour arrière ne sont pas intégrés.
+- Mode de test isolé `--synthetic-trust-test` (outils `synth_submit` et
+  `synth_status`) pour essayer la chaîne synthétique MCP/outbox/témoin sans
+  toucher aux mémoires réelles.
+- Documentation des limites dans [SECURITE.md](SECURITE.md) et tests de panne,
+  de reprise et de concurrence.

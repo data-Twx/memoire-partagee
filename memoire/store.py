@@ -9,6 +9,7 @@ d'entrées, et beaucoup plus compact).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import lzma
 import os
@@ -32,11 +33,19 @@ KINDS = ("note", "decision", "convention", "interface", "test", "piege", "missio
 MAX_CONTENT_CHARS = 20000
 MAX_SUMMARY_CHARS = 600
 _SECRET_PATTERNS = [
-    re.compile(r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----", re.I),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b", re.I),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b", re.I),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", re.I),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b", re.I),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/\-]{12,}={0,2}", re.I),
+    re.compile(r"\b(?:password|passwd|mot[_ -]de[_ -]passe|api[_ -]?key|access[_ -]?token|secret)\s*['\"]?\s*[:=]\s*['\"]?[^\s'\",;]+", re.I),
+    re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^\s/@:]+:[^\s/@]+@", re.I),
+]
+_PERSONAL_PATTERNS = [
+    re.compile(r"\b[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b"),
+    re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]){11,30}\b", re.I),
+    re.compile(r"(?<!\w)\+[1-9]\d(?:[ .()-]*\d){7,13}(?!\w)"),
 ]
 
 
@@ -46,6 +55,10 @@ def now_utc() -> str:
 
 def contains_secret(text: str) -> bool:
     return any(p.search(text or "") for p in _SECRET_PATTERNS)
+
+def _contains_personal_data(text: str) -> bool:
+    """Heuristiques limitées, sans garantie de détecter toute donnée personnelle."""
+    return any(p.search(text or "") for p in _PERSONAL_PATTERNS)
 
 
 def _fold(text: str) -> str:
@@ -98,34 +111,108 @@ def _normalize_tags(tags: Any) -> list[str]:
 
 
 class MemoryStore:
-    def __init__(self, db_path: str | Path | None = None, default_project: str | None = None):
+    """Stockage SQLite ; une base POSIX existante doit être privée (mode 0600 au plus).
+
+    Les permissions existantes ne sont jamais corrigées automatiquement. Les dossiers
+    préexistants restent inchangés et doivent être protégés par leur propriétaire.
+    L'audit SQLite des nouvelles bases n'est pas protégé contre l'altération :
+    une personne contrôlant le fichier peut aussi supprimer son marqueur.
+    """
+    def __init__(self, db_path: str | Path | None = None, default_project: str | None = None,
+                 encryption_key: bytes | None = None, *, read_only: bool = False):
+        if encryption_key is not None and not db_path:
+            raise ValueError("Le mode chiffré exige un chemin de base explicite.")
+        if encryption_key is not None and (not isinstance(encryption_key, bytes) or len(encryption_key) != 32):
+            raise ValueError("La clé de chiffrement doit contenir exactement 32 octets.")
+        self._encryption_key = encryption_key
+        self._dbapi = sqlite3
+        if encryption_key is not None:
+            try:
+                import sqlcipher3.dbapi2 as sqlcipher
+            except ImportError:
+                raise RuntimeError("SQLCipher est requis pour ouvrir une base chiffrée.") from None
+            self._dbapi = sqlcipher
         self.db_path = Path(db_path).expanduser() if db_path else DEFAULT_DB_PATH
         self.db_path = self.db_path.resolve()
+        self._read_only = read_only
         self.default_project = (default_project if default_project is not None else os.environ.get("MEMOIRE_PROJET", "")).strip()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if read_only:
+            if not self.db_path.is_file():
+                raise ValueError("Une base existante est requise en lecture seule.")
+            if os.name == "posix" and self.db_path.stat().st_mode & 0o077:
+                raise PermissionError("Base existante accessible au groupe ou aux autres ; corrigez ses permissions avant ouverture.")
+            with self._tx(readonly=True) as con:
+                self._audit_enabled = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_events'"
+                ).fetchone() is not None
+            return
+        # Ne jamais changer les permissions d'un répertoire préexistant.
+        missing = []
+        parent = self.db_path.parent
+        while not parent.exists():
+            missing.append(parent)
+            parent = parent.parent
+        for directory in reversed(missing):
+            directory.mkdir(mode=0o700, exist_ok=True)
+        # Sérialise création ET initialisation entre constructeurs coopérants.
+        # Le verrou du répertoire évite une fenêtre entre O_EXCL et le verrou du fichier.
+        if os.name != "posix":
+            raise RuntimeError("L'initialisation concurrente exige un système POSIX.")
+        import fcntl
+        dir_fd = os.open(self.db_path.parent, os.O_RDONLY)
         try:
-            os.chmod(self.db_path.parent, 0o700)
-        except OSError:
-            pass
-        self._init_db()
-        try:
-            os.chmod(self.db_path, 0o600)
-        except OSError:
-            pass
+            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+            try:
+                fd = os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                created = False
+                if self.db_path.stat().st_mode & 0o077:
+                    raise PermissionError("Base existante accessible au groupe ou aux autres ; corrigez ses permissions avant ouverture.")
+                if self.db_path.stat().st_size == 0:
+                    raise RuntimeError("Base existante incomplète ou non initialisée ; aucune migration automatique.")
+            else:
+                created = True
+                os.close(fd)
+            self._init_db(created)
+        finally:
+            os.close(dir_fd)
 
     # ------------------------------------------------------------------ db
-    def _connect(self) -> sqlite3.Connection:
-        con = sqlite3.connect(str(self.db_path), timeout=15)
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA busy_timeout=8000")
-        con.execute("PRAGMA journal_mode=WAL")
-        con.execute("PRAGMA synchronous=NORMAL")
-        return con
+    def _connect(self, readonly: bool = False) -> sqlite3.Connection:
+        if self._read_only and not readonly:
+            raise RuntimeError("Cette instance de stockage est en lecture seule.")
+        if self._encryption_key is not None:
+            with self.db_path.open("rb") as db_file:
+                if db_file.read(16) == b"SQLite format 3\x00":
+                    raise ValueError("Une base SQLite en clair ne peut pas être ouverte en mode chiffré.")
+        con = None
+        try:
+            target = self.db_path.as_uri() + "?mode=ro" if readonly else str(self.db_path)
+            con = self._dbapi.connect(target, timeout=15, uri=readonly)
+            if self._encryption_key is not None:
+                con.execute(f"""PRAGMA key = "x'{self._encryption_key.hex()}'" """)
+                version = con.execute("PRAGMA cipher_version").fetchone()
+                if not version or not version[0]:
+                    raise RuntimeError("SQLCipher indisponible.")
+                con.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                con.execute("PRAGMA temp_store=MEMORY")
+            con.row_factory = self._dbapi.Row
+            con.execute("PRAGMA busy_timeout=8000")
+            if not readonly:
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute("PRAGMA synchronous=NORMAL")
+            return con
+        except Exception:
+            if con is not None:
+                con.close()
+            if self._encryption_key is not None:
+                raise RuntimeError("Impossible d'ouvrir la base avec SQLCipher.") from None
+            raise
 
     @contextmanager
-    def _tx(self):
+    def _tx(self, readonly: bool = False):
         """Ouvre une connexion, commit/rollback puis la ferme toujours."""
-        con = self._connect()
+        con = self._connect(readonly=readonly)
         try:
             yield con
             con.commit()
@@ -135,9 +222,18 @@ class MemoryStore:
         finally:
             con.close()
 
-    def _init_db(self) -> None:
+    def _init_db(self, created: bool) -> None:
         with self._tx() as con:
-            con.executescript(
+            con.execute("BEGIN IMMEDIATE")
+            if not created:
+                # Une création interrompue ne doit jamais devenir implicitement
+                # une « ancienne base » sans journal à la prochaine ouverture.
+                names = {row[0] for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('entries', 'meta')"
+                )}
+                if names != {"entries", "meta"}:
+                    raise RuntimeError("Base existante incomplète ou non initialisée ; aucune migration automatique.")
+            con.execute(
                 """
                 CREATE TABLE IF NOT EXISTS entries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -150,14 +246,143 @@ class MemoryStore:
                     last_used_at TEXT,
                     use_count INTEGER NOT NULL DEFAULT 0,
                     active INTEGER NOT NULL DEFAULT 1
-                );
-                CREATE INDEX IF NOT EXISTS idx_entries_vis ON entries(active, scope, project);
-                CREATE INDEX IF NOT EXISTS idx_entries_hash ON entries(content_hash, active);
-                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+                )
                 """
             )
+            con.execute("CREATE INDEX IF NOT EXISTS idx_entries_vis ON entries(active, scope, project)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_entries_hash ON entries(content_hash, active)")
+            con.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            if created:
+                con.execute("""
+                    CREATE TABLE audit_events (
+                        id INTEGER PRIMARY KEY,
+                        timestamp TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        result TEXT NOT NULL,
+                        entry_id INTEGER,
+                        scope TEXT
+                    )
+                """)
+                con.execute("INSERT INTO meta(key, value) VALUES('audit_enabled', '1')")
             con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', '1')")
-            con.commit()
+            table_exists = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_events'"
+            ).fetchone() is not None
+            marker_exists = con.execute(
+                "SELECT 1 FROM meta WHERE key = 'audit_enabled'"
+            ).fetchone() is not None
+            self._audit_enabled = table_exists or marker_exists
+
+    def _audit(self, con: sqlite3.Connection, action: str, result: str,
+               entry_id: int | None = None, scope: str | None = None) -> None:
+        """Même transaction que la mutation ; aucune donnée libre du client."""
+        if self._audit_enabled:
+            marker = con.execute("SELECT value FROM meta WHERE key = 'audit_enabled'").fetchone()
+            if marker is None or marker[0] != "1":
+                raise RuntimeError("Marqueur du journal d'audit absent ou invalide.")
+            timestamp = now_utc()
+            cursor = con.execute(
+                "INSERT INTO audit_events(timestamp, action, result, entry_id, scope) VALUES (?, ?, ?, ?, ?)",
+                (timestamp, action, result, entry_id, scope),
+            )
+            # Un déclencheur SQLite peut ignorer, effacer ou modifier l'insertion.
+            # Vérifier sa présence avant de valider la mutation métier.
+            row = con.execute(
+                "SELECT timestamp, action, result, entry_id, scope FROM audit_events WHERE id = ?",
+                (cursor.lastrowid,),
+            ).fetchone()
+            if cursor.rowcount != 1 or row is None or tuple(row) != (timestamp, action, result, entry_id, scope):
+                raise RuntimeError("Écriture du journal transactionnel non confirmée.")
+
+    def audit_recent(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Derniers événements locaux, bornés ; erreur explicite sans journal."""
+        limit = max(1, min(int(limit), 1000))
+        with self._tx(readonly=True) as con:
+            if not self._audit_enabled:
+                raise RuntimeError("Journal d'audit absent de cette base.")
+            marker = con.execute("SELECT value FROM meta WHERE key = 'audit_enabled'").fetchone()
+            if marker is None or marker[0] != "1":
+                raise RuntimeError("Marqueur du journal d'audit absent ou invalide.")
+            rows = con.execute(
+                "SELECT id, timestamp, action, result, entry_id, scope "
+                "FROM audit_events ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def _audit_checkpoint_snapshot(self, max_id: int | None = None) -> dict[str, Any]:
+        """Calcule l'empreinte d'un instantané, sans écriture ni migration."""
+        with self._tx(readonly=True) as con:
+            con.execute("BEGIN")
+            names = {row[0] for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('meta', 'audit_events')"
+            )}
+            if names != {"meta", "audit_events"}:
+                raise RuntimeError("Tables du journal d'audit absentes.")
+            marker = con.execute("SELECT value FROM meta WHERE key='audit_enabled'").fetchone()
+            if marker is None or marker[0] != "1":
+                raise RuntimeError("Marqueur du journal d'audit absent ou invalide.")
+            query = ("SELECT id, timestamp, action, result, entry_id, scope "
+                     "FROM audit_events")
+            params = ()
+            if max_id == 0:
+                # Aucun événement n'était ancré, quels que soient les ajouts ultérieurs.
+                query += " WHERE 0"
+            elif max_id is not None:
+                query += " WHERE id <= ?"
+                params = (max_id,)
+            query += " ORDER BY id"
+            digest = hashlib.sha256()
+            count = 0
+            last_id = 0
+            for row in con.execute(query, params):
+                values = list(row)
+                if (type(values[0]) is not int or values[0] <= last_id
+                        or any(type(v) is not str for v in values[1:4])
+                        or (values[4] is not None and type(values[4]) is not int)
+                        or (values[5] is not None and type(values[5]) is not str)):
+                    raise ValueError("Événement d'audit invalide.")
+                # V1 : tableau JSON compact ASCII par ligne, colonnes dans l'ordre SQL.
+                for chunk in json.JSONEncoder(ensure_ascii=True, separators=(",", ":")).iterencode(values):
+                    digest.update(chunk.encode("ascii"))
+                digest.update(b"\n")
+                count += 1
+                last_id = values[0]
+            return {"version": 1, "count": count, "max_id": last_id, "sha256": digest.hexdigest()}
+
+    def audit_checkpoint(self) -> dict[str, Any]:
+        """Ancrage JSON du journal courant ; conserver une copie externe de confiance.
+
+        V1 hache chaque tableau JSON ASCII compact [id,timestamp,action,result,
+        entry_id,scope], suivi de LF, par id croissant. Le résultat ne contient
+        aucun événement. Il ne couvre ni les données entries ni les événements
+        ultérieurs ; il n'authentifie pas lui-même l'ancrage. Un ancrage vide
+        ne couvre aucun événement et ne détecte aucune troncature du journal.
+        """
+        return self._audit_checkpoint_snapshot()
+
+    def audit_verify_checkpoint(self, checkpoint: dict[str, Any]) -> bool:
+        """Vérifie le préfixe ancré ; ValueError pour un format non fiable invalide.
+
+        Un ancrage vide vérifie seulement sa propre empreinte et la présence du
+        journal et de son marqueur : aucun événement n'est alors couvert.
+        """
+        if (type(checkpoint) is not dict
+                or set(checkpoint) != {"version", "count", "max_id", "sha256"}
+                or type(checkpoint["version"]) is not int or checkpoint["version"] != 1
+                or type(checkpoint["count"]) is not int
+                or type(checkpoint["max_id"]) is not int
+                or not 0 <= checkpoint["count"] <= checkpoint["max_id"] <= 2**63 - 1
+                or (checkpoint["count"] == 0) != (checkpoint["max_id"] == 0)
+                or type(checkpoint["sha256"]) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", checkpoint["sha256"]) is None):
+            raise ValueError("Format d'ancrage d'audit invalide.")
+        try:
+            actual = self._audit_checkpoint_snapshot(checkpoint["max_id"])
+        except ValueError:
+            return False
+        return (actual["count"] == checkpoint["count"]
+                and actual["max_id"] == checkpoint["max_id"]
+                and hmac.compare_digest(actual["sha256"], checkpoint["sha256"]))
 
     # ------------------------------------------------------------------ helpers
     def _resolve_project(self, project: str | None, scope: str) -> str:
@@ -220,8 +445,11 @@ class MemoryStore:
             raise ValueError("Contenu vide.")
         if len(content) > MAX_CONTENT_CHARS:
             raise ValueError(f"Contenu trop long ({len(content)} > {MAX_CONTENT_CHARS} caractères).")
-        if contains_secret(content) or contains_secret(summary or ""):
-            raise ValueError("Contenu refusé : il ressemble à un secret (clé/token). La mémoire partagée ne stocke pas de secrets.")
+        raw_tags = [tags] if isinstance(tags, str) else list(tags or [])
+        tags_list = _normalize_tags(tags if isinstance(tags, str) else raw_tags)
+        for value in (content, summary or "", source or "", *(str(tag) for tag in raw_tags), *tags_list):
+            if contains_secret(value) or _contains_personal_data(value):
+                raise ValueError("Contenu refusé : possible secret ou donnée personnelle. La détection est imparfaite.")
         scope = (scope or "project").strip().lower()
         if scope not in SCOPES:
             raise ValueError(f"scope invalide : {scope!r}")
@@ -231,7 +459,6 @@ class MemoryStore:
         importance = max(1, min(int(importance or 3), 5))
         proj = self._resolve_project(project, scope)
         summary = (summary or "").strip()[:MAX_SUMMARY_CHARS]
-        tags_list = _normalize_tags(tags)
         content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
         now = now_utc()
 
@@ -251,8 +478,8 @@ class MemoryStore:
                 }
                 blob, _, _ = _pack(payload)
                 con.execute("UPDATE entries SET payload = ?, updated_at = ? WHERE id = ?", (blob, now, old["id"]))
-                con.commit()
-                updated = self._get_raw(old["id"])
+                self._audit(con, "save", "deduplicated", old["id"], scope)
+                updated = self._row_to_record(con.execute("SELECT * FROM entries WHERE id = ?", (old["id"],)).fetchone())
                 updated["deduplicated"] = True
                 return updated
             payload = {"c": content, "s": summary, "t": tags_list, "k": kind, "sc": source, "i": importance, "cr": now, "up": now}
@@ -262,8 +489,8 @@ class MemoryStore:
                 (blob, scope, proj, content_hash, now, now),
             )
             new_id = int(cur.lastrowid)
-            con.commit()
-        rec = self._get_raw(new_id)
+            self._audit(con, "save", "created", new_id, scope)
+            rec = self._row_to_record(con.execute("SELECT * FROM entries WHERE id = ?", (new_id,)).fetchone())
         rec["deduplicated"] = False
         rec["_storage"] = {"payload_bytes": len(blob), "json_bytes": raw_len, "mode": ("raw", "zlib", "lzma")[mode]}
         return rec
@@ -278,12 +505,13 @@ class MemoryStore:
         eid = self._normalize_id(entry_id)
         cond, params = self._visibility(project)
         with self._tx() as con:
+            con.execute("BEGIN IMMEDIATE")
             row = con.execute(f"SELECT * FROM entries WHERE id = ? AND {cond}", [eid, *params]).fetchone()
             if row is None:
                 return None
             now = now_utc()
             con.execute("UPDATE entries SET last_used_at = ?, use_count = use_count + 1 WHERE id = ?", (now, eid))
-            con.commit()
+            self._audit(con, "get", "updated", eid, row["scope"])
             row = con.execute("SELECT * FROM entries WHERE id = ?", (eid,)).fetchone()
         return self._row_to_record(row) if row is not None else None
 
@@ -379,14 +607,15 @@ class MemoryStore:
         eid = self._normalize_id(entry_id)
         cond, params = self._visibility(project)
         with self._tx() as con:
-            row = con.execute(f"SELECT id FROM entries WHERE id = ? AND {cond}", [eid, *params]).fetchone()
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(f"SELECT id, scope FROM entries WHERE id = ? AND {cond}", [eid, *params]).fetchone()
             if row is None:
                 return {"forgotten": False, "id": eid, "reason": "introuvable ou hors périmètre"}
             if hard:
                 con.execute("DELETE FROM entries WHERE id = ?", (eid,))
             else:
                 con.execute("UPDATE entries SET active = 0, updated_at = ? WHERE id = ?", (now_utc(), eid))
-            con.commit()
+            self._audit(con, "forget", "hard" if hard else "soft", eid, row["scope"])
         return {"forgotten": True, "id": eid, "ref": self._format_ref(eid), "hard": bool(hard)}
 
     def stats(self, project: str | None = None) -> dict[str, Any]:
@@ -436,7 +665,7 @@ class MemoryStore:
         }
 
     def compact(self) -> dict[str, Any]:
-        """Recompacte la base (VACUUM + checkpoint WAL) et retourne les statistiques."""
+        """VACUUM et checkpoint ne sont pas transactionnels avec le journal d'audit."""
         with self._tx() as con:
             try:
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -466,6 +695,7 @@ class MemoryStore:
         if len(value) > 1000:
             raise ValueError("MOTD trop long (1000 caractères max).")
         with self._tx() as con:
+            con.execute("BEGIN IMMEDIATE")
             if value:
                 con.execute(
                     "INSERT INTO meta(key, value) VALUES('motd', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -473,6 +703,7 @@ class MemoryStore:
                 )
             else:
                 con.execute("DELETE FROM meta WHERE key = 'motd'")
+            self._audit(con, "set_motd", "updated" if value else "reset")
         return value or DEFAULT_MOTD
 
     def context(self, query: str = "", project: str | None = None, limit: int = 8, max_chars: int = 4000) -> str:

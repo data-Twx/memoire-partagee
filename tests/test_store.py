@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import os
+import stat
 from pathlib import Path
 
 from memoire.store import DEFAULT_MOTD, MemoryStore, _pack, _unpack, contains_secret
@@ -150,6 +152,69 @@ class MemoryStoreTests(unittest.TestCase):
         rec = self.store.save("Fait global", scope="global")
         self.assertEqual(rec["project"], "")
         self.assertEqual(len(self.store.search("global", project="/projets/alpha")), 1)
+
+    def test_sensitive_fields_rejected_without_writing(self):
+        examples = [
+            "sk-" + "A1" * 16,
+            "AKIA" + "A1" * 8,
+            "password=synthetic-value",
+            "password=hunter2",
+            "postgresql://testuser:testpass@localhost/testdb",
+            "Bearer " + "x" * 24,
+            "person@example.invalid",
+            "FR76 3000 6000 0112 3456 7890 189",
+            "+33 6 12 34 56 78",
+        ]
+        self.store.save("Fait existant")
+        for value in examples:
+            for field in ("content", "summary", "source", "tags"):
+                with self.subTest(field=field, example=value[:8]):
+                    kwargs = {"content": "Fait existant"}
+                    kwargs[field] = [value] if field == "tags" else value
+                    with self.assertRaises(ValueError) as error:
+                        self.store.save(**kwargs)
+                    self.assertNotIn(value, str(error.exception))
+        self.assertEqual(len(self.store.recent()), 1)
+        self.assertEqual(self.store.recent()[0]["source"], "")
+        self.assertEqual(self.store.save("Autre fait", tags="un,deux")["tags"], ["un", "deux"])
+
+    def test_sensitive_tags_and_source_before_and_after_normalization(self):
+        for field in ("tags", "source"):
+            for value in ("  AKIA" + "A1" * 8 + "  ", "  Password = hunter2  "):
+                with self.subTest(field=field, value=value[:12]):
+                    kwargs = {field: [value] if field == "tags" else value}
+                    with self.assertRaises(ValueError) as error:
+                        self.store.save("Fait neutre", **kwargs)
+                    self.assertNotIn(value.strip(), str(error.exception))
+        # Les espaces et la casse ne doivent pas empêcher le refus.
+        with self.assertRaises(ValueError):
+            self.store.save("Fait neutre", tags=["  PERSON@EXAMPLE.INVALID  "])
+
+    @unittest.skipUnless(os.name == "posix", "permissions POSIX")
+    def test_initialization_permissions(self):
+        parent = Path(self.tmp.name) / "existing"
+        parent.mkdir(mode=0o755)
+        parent.chmod(0o755)
+        db = parent / "new.db"
+        old_umask = os.umask(0)
+        try:
+            MemoryStore(db, default_project="test")
+            nested = parent / "new" / "nested" / "other.db"
+            MemoryStore(nested, default_project="test")
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(db.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(nested.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(nested.parent.parent.stat().st_mode), 0o700)
+        db.chmod(0o640)
+        before = db.read_bytes()
+        with self.assertRaises(PermissionError):
+            MemoryStore(db, default_project="test")
+        self.assertEqual(stat.S_IMODE(db.stat().st_mode), 0o640)
+        self.assertEqual(db.read_bytes(), before)
+        db.chmod(0o600)
+        MemoryStore(db, default_project="test")
 
 
 if __name__ == "__main__":

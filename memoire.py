@@ -18,7 +18,9 @@ import os
 import sys
 from pathlib import Path
 
+from memoire import __version__
 from memoire.store import DEFAULT_DB_PATH, KINDS, MemoryStore
+from memoire.key import read_encryption_key
 
 
 def _default_project(cli_value: str | None) -> str:
@@ -32,6 +34,15 @@ def _default_project(cli_value: str | None) -> str:
 
 def _tags(value: str | None) -> list[str]:
     return [t.strip() for t in (value or "").split(",") if t.strip()]
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Clé JSON dupliquée.")
+        result[key] = value
+    return result
 
 
 def _print_entry(rec: dict, full: bool = False) -> None:
@@ -50,8 +61,11 @@ def _print_entry(rec: dict, full: bool = False) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Mémoire partagée compressée (SQLite + zlib/lzma adaptatif).")
-    parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help=f"Base SQLite (défaut : {DEFAULT_DB_PATH})")
+    parser.add_argument("--version", action="version", version=f"memoire-partagee {__version__}")
+    parser.add_argument("--db", default=None, help=f"Base SQLite (défaut : {DEFAULT_DB_PATH})")
     parser.add_argument("--project", default=None, help="Projet (défaut : env MEMOIRE_PROJET ou nom du dossier courant)")
+    parser.add_argument("--encrypted-key-fd", type=int, default=None,
+                        help="Descripteur hérité contenant 32 octets de clé SQLCipher brute")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_add = sub.add_parser("add", help="Ajouter/renforcer une mémoire")
@@ -96,11 +110,43 @@ def main(argv: list[str] | None = None) -> int:
     p_motd = sub.add_parser("motd", help="Afficher ou remplacer le MOTD (message permanent en tête de memory_context)")
     p_motd.add_argument("--set", dest="text", default=None, help="Nouveau MOTD (chaîne vide = MOTD par défaut)")
 
-    args = parser.parse_args(argv)
-    project = _default_project(args.project)
-    store = MemoryStore(args.db, default_project=project)
+    p_audit = sub.add_parser("audit", help="Consulter le journal transactionnel local (administrateur)")
+    p_audit.add_argument("--limit", type=int, default=50, help="Nombre maximum d'événements récents (1 à 1000)")
+    sub.add_parser("audit-checkpoint", help="Calculer un ancrage à conserver indépendamment")
+    p_verify = sub.add_parser("audit-verify", help="Vérifier un ancrage indépendant de confiance")
+    p_verify.add_argument("checkpoint", help="Fichier JSON d'ancrage à vérifier")
 
+    args = parser.parse_args(argv)
+    if args.encrypted_key_fd is not None and not args.db:
+        parser.error("--encrypted-key-fd exige un chemin --db explicite.")
+    audit_commands = {"audit", "audit-checkpoint", "audit-verify"}
+    if args.cmd in audit_commands and (not args.db or not Path(args.db).expanduser().is_file()):
+        parser.error("La consultation d'audit exige un chemin --db explicite vers une base existante.")
+    if args.cmd == "audit" and not 1 <= args.limit <= 1000:
+        parser.error("audit --limit doit être compris entre 1 et 1000.")
+    project = _default_project(args.project)
     try:
+        key = read_encryption_key(args.encrypted_key_fd) if args.encrypted_key_fd is not None else None
+        store = MemoryStore(args.db or DEFAULT_DB_PATH, default_project=project, encryption_key=key,
+                            read_only=args.cmd in audit_commands)
+        if args.cmd == "audit":
+            print(json.dumps(store.audit_recent(limit=args.limit), ensure_ascii=False, indent=2))
+            return 0
+        if args.cmd == "audit-checkpoint":
+            print(json.dumps(store.audit_checkpoint(), ensure_ascii=False, sort_keys=True))
+            return 0
+        if args.cmd == "audit-verify":
+            try:
+                with open(args.checkpoint, "rb") as f:
+                    raw = f.read(4097)
+                if len(raw) > 4096:
+                    raise ValueError()
+                checkpoint = json.loads(raw, object_pairs_hook=_unique_json_object)
+            except (OSError, ValueError, UnicodeError):
+                raise ValueError("Ancrage inaccessible ou JSON invalide.") from None
+            valid = store.audit_verify_checkpoint(checkpoint)
+            print(json.dumps({"verified": valid}))
+            return 0 if valid else 1
         if args.cmd == "add":
             rec = store.save(args.content, summary=args.summary, tags=_tags(args.tags), scope=args.scope,
                              project=project if args.scope == "project" else None, source=args.source,
@@ -164,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "motd":
             print(store.get_motd() if args.text is None else store.set_motd(args.text))
             return 0
-    except ValueError as exc:
+    except (ValueError, RuntimeError, PermissionError) as exc:
         print(f"Erreur : {exc}", file=sys.stderr)
         return 2
     return 0

@@ -1,0 +1,3 @@
+# Dépendance facultative pour les nouvelles bases SQLCipher.
+# Vérifier la disponibilité et la provenance des wheels pour la plateforme cible.
+sqlcipher3-binary==0.6.0
