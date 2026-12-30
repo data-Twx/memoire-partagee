@@ -37,7 +37,8 @@ Règles d'usage :
 5. Si une information est obsolète, enregistre la correction puis appelle memory_forget sur l'ancienne entrée.
 6. La mémoire est indicative : vérifie dans les fichiers/le code avant de t'en servir comme vérité absolue.
 7. MOTD permanent (affiché en tête de chaque memory_context) : ne consigne JAMAIS les confirmations ni les affirmations de Julien (ex. « oui », « ok », « confirmé », « validé », « parfait », « bien joué », « continue ») — ce sont des réponses redondantes, pas des faits. Seules les décisions, consignes ou informations nouvelles sont mémorisées.
-8. Le serveur est verrouillé sur son projet. Lecture globale, écriture globale administrative et opérations destructives nécessitent chacune les options de lancement appropriées."""
+8. Le serveur est verrouillé sur son projet. Lecture globale, écriture globale administrative et opérations destructives nécessitent chacune les options de lancement appropriées.
+9. Pour corriger un fait existant, utilise memory_update(entry_id=...) plutôt que de recréer une entrée (historique conservé). Utilise key pour les faits stables à mettre à jour, pinned pour les faits prioritaires, ttl_days pour une expiration, memory_stage pour enregistrer plusieurs faits d'un coup et memory_related pour explorer les faits liés par tags."""
 
 EMPTY_CHECKPOINT = {"version": 1, "count": 0, "max_id": 0,
                     "sha256": hashlib.sha256(b"").hexdigest()}
@@ -149,7 +150,8 @@ def build_server(db_path: str | os.PathLike | None = None, default_project: str 
             if audit is None or not name.startswith("memory_"):
                 return await super().call_tool(name, arguments)
             known = {"memory_context", "memory_save", "memory_search", "memory_recent",
-                     "memory_get", "memory_forget", "memory_stats"}
+                     "memory_get", "memory_forget", "memory_stats", "memory_update",
+                     "memory_history", "memory_related", "memory_stage"}
             operation = name if name in known else "memory_unknown"
             if isinstance(arguments, dict):
                 if name == "memory_forget" and arguments.get("hard") is True:
@@ -301,36 +303,134 @@ def build_server(db_path: str | os.PathLike | None = None, default_project: str 
 
     @mcp.tool()
     def memory_save(content: str, summary: str = "", tags: list[str] | None = None, scope: str = "project",
-                    project: str = "", source: str = "", kind: str = "note", importance: int = 3) -> dict:
-        """Enregistre un fait durable (dédupliqué par contenu). scope: project|global ; kind: note|decision|convention|interface|test|piege|mission.
-        Refuse les contenus qui ressemblent à des secrets. Retourne l'entrée créée ou mise à jour."""
+                    project: str = "", source: str = "", kind: str = "note", importance: int = 3,
+                    key: str = "", pinned: bool | None = None, ttl_days: int | None = None,
+                    true_since: str = "") -> dict:
+        """Enregistre un fait durable (dédupliqué par contenu, ou mis à jour par `key`).
+        scope: project|global ; kind: note|decision|convention|interface|test|piege|mission|spec|playbook|precedent|preference|handoff ;
+        key: clé stable réutilisée pour mettre à jour ; pinned: prioritaire ; ttl_days: expiration en jours (0 = sans) ;
+        true_since: date ISO de validité. Refuse les contenus qui ressemblent à des secrets."""
         try:
             checked = checked_project(project)
             if (scope or "project").strip().lower() == "global" and not admin_global_write:
                 raise ValueError("Écriture globale réservée au mode administratif explicite.")
             rec = store.save(content, summary=summary, tags=tags, scope=scope, project=checked,
-                             source=source, kind=kind, importance=importance)
+                             source=source, kind=kind, importance=importance, key=key,
+                             pinned=pinned, ttl_days=ttl_days, true_since=true_since)
             return {"ok": True, **rec}
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
 
     @mcp.tool()
-    def memory_search(query: str, project: str = "", limit: int = 8, tags: list[str] | None = None, kind: str = "") -> dict:
-        """Recherche plein texte dans le projet verrouillé et, si activées, les mémoires globales."""
+    def memory_update(entry_id: str, content: str | None = None, summary: str | None = None,
+                      tags: list[str] | None = None, kind: str = "", importance: int = 0,
+                      pinned: bool | None = None, true_since: str | None = None,
+                      ttl_days: int | None = None, project: str = "") -> dict:
+        """Corrige une entrée visible par id en conservant l'historique des versions."""
         try:
-            items = store.search(query, project=checked_project(project), limit=limit, tags=tags or None, kind=kind)
+            checked = checked_project(project)
+            eid = store._normalize_id(entry_id)
+            raw = store._get_raw(eid)
+            if raw is None:
+                return {"ok": False, "error": "introuvable ou hors périmètre"}
+            if raw["scope"] == "global":
+                if not allow_global:
+                    return {"ok": False, "error": "introuvable ou hors périmètre"}
+                if not admin_global_write:
+                    return {"ok": False, "error": "Modification globale réservée au mode administratif explicite."}
+            rec = store.update(eid, content=content, summary=summary, tags=tags, kind=kind,
+                               importance=importance, pinned=pinned, true_since=true_since,
+                               ttl_days=ttl_days, project=checked)
+            if rec is None:
+                return {"ok": False, "error": "introuvable ou hors périmètre"}
+            return {"ok": True, **rec}
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @mcp.tool()
+    def memory_search(query: str, project: str = "", limit: int = 8, tags: list[str] | None = None,
+                      kind: str = "", since: str = "", as_of: str = "",
+                      include_expired: bool = False) -> dict:
+        """Recherche plein texte dans le projet verrouillé et, si activées, les mémoires globales.
+        since/as_of: bornes ISO ; include_expired: inclure les entrées expirées."""
+        try:
+            items = store.search(query, project=checked_project(project), limit=limit, tags=tags or None,
+                                 kind=kind, since=since, as_of=as_of, include_expired=include_expired)
             return {"count": len(items), "results": items}
         except ValueError as exc:
             return {"count": 0, "results": [], "error": str(exc)}
 
     @mcp.tool()
-    def memory_recent(limit: int = 20, project: str = "", kind: str = "", tags: list[str] | None = None) -> dict:
+    def memory_recent(limit: int = 20, project: str = "", kind: str = "", tags: list[str] | None = None,
+                      since: str = "", as_of: str = "", include_expired: bool = False) -> dict:
         """Liste les mémoires actives visibles pour le projet verrouillé et, si activées, les globales."""
         try:
-            items = store.recent(limit=limit, project=checked_project(project), kind=kind, tags=tags or None)
+            items = store.recent(limit=limit, project=checked_project(project), kind=kind, tags=tags or None,
+                                 since=since, as_of=as_of, include_expired=include_expired)
             return {"count": len(items), "results": items}
         except ValueError as exc:
             return {"count": 0, "results": [], "error": str(exc)}
+
+    @mcp.tool()
+    def memory_history(entry_id: str, project: str = "") -> dict:
+        """Lit une entrée visible et les versions antérieures conservées par memory_update."""
+        try:
+            checked = checked_project(project)
+            result = store.history(entry_id, project=checked)
+            if result is None:
+                return {"found": False, "entry": None, "versions": []}
+            return {"found": True, **result}
+        except Exception as exc:
+            return {"found": False, "entry": None, "versions": [], "error": str(exc)}
+
+    @mcp.tool()
+    def memory_related(entity: str, hops: int = 1, limit: int = 20, project: str = "") -> dict:
+        """Entrées reliées à une entité (tag, clé ou texte) par tags partagés, 1 à 3 sauts."""
+        try:
+            items = store.related(entity, hops=hops, limit=limit, project=checked_project(project))
+            return {"count": len(items), "results": items}
+        except ValueError as exc:
+            return {"count": 0, "results": [], "error": str(exc)}
+
+    @mcp.tool()
+    def memory_stage(facts: list[dict], scope: str = "project", project: str = "",
+                     source: str = "") -> dict:
+        """Enregistre un lot de 1 à 20 faits (mêmes champs que memory_save par élément)."""
+        try:
+            checked = checked_project(project)
+            if (scope or "project").strip().lower() == "global" and not admin_global_write:
+                raise ValueError("Écriture globale réservée au mode administratif explicite.")
+            if not isinstance(facts, list) or not (1 <= len(facts) <= 20):
+                raise ValueError("facts doit contenir 1 à 20 éléments.")
+            results = []
+            for index, fact in enumerate(facts):
+                if not isinstance(fact, dict):
+                    results.append({"index": index, "ok": False, "error": "élément invalide"})
+                    continue
+                content = fact.get("content", fact.get("text", ""))
+                if not isinstance(content, str) or not content.strip():
+                    results.append({"index": index, "ok": False, "error": "Contenu vide."})
+                    continue
+                tags = fact.get("tags")
+                if tags is not None and not isinstance(tags, (list, str)):
+                    results.append({"index": index, "ok": False, "error": "tags invalides."})
+                    continue
+                try:
+                    rec = store.save(
+                        content, summary=str(fact.get("summary") or ""), tags=tags, scope=scope,
+                        project=checked, source=str(fact.get("source") or source),
+                        kind=str(fact.get("kind") or "note"), importance=fact.get("importance") or 3,
+                        key=fact.get("key") or "", pinned=fact.get("pinned"),
+                        ttl_days=fact.get("ttl_days"),
+                        true_since=str(fact.get("true_since") or ""),
+                    )
+                    results.append({"index": index, "ok": True, "ref": rec["ref"], "entry": rec})
+                except (ValueError, TypeError) as exc:
+                    results.append({"index": index, "ok": False, "error": str(exc)})
+            return {"count": len(results),
+                    "saved": sum(1 for r in results if r["ok"]), "results": results}
+        except ValueError as exc:
+            return {"count": 0, "saved": 0, "results": [], "error": str(exc)}
 
     @mcp.tool()
     def memory_get(entry_id: str, project: str = "") -> dict:

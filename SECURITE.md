@@ -32,6 +32,13 @@ client. Ne pas exposer HTTP : même une écoute sur boucle locale peut être
 accessible à d'autres processus locaux. Les champs `source` et `project` sont
 déclaratifs et ne constituent pas une identité ni un journal d'audit.
 
+Le dashboard local (`dashboard.py`) lit la base des mémoires en lecture seule et
+écrit uniquement le registre séparé projets/groupes/autorisations. Il refuse
+toute adresse non loopback et n'offre aucune authentification réseau : ne pas
+l'exposer. Les groupes et permissions sont une politique de visibilité locale
+(prévisualisation et future base d'autorisation), pas une authentification des
+clients MCP ni une barrière de sécurité sur la base.
+
 ## Nouvelle base SQLCipher
 
 Le pilote facultatif `sqlcipher3-binary` figure dans

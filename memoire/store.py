@@ -18,7 +18,7 @@ import sqlite3
 import unicodedata
 import zlib
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -29,7 +29,10 @@ DEFAULT_MOTD = (
     "ce sont des réponses redondantes, pas des faits. Ne mémorise que les décisions, consignes ou informations nouvelles."
 )
 SCOPES = ("project", "global")
-KINDS = ("note", "decision", "convention", "interface", "test", "piege", "mission", "archive")
+KINDS = ("note", "decision", "convention", "interface", "test", "piege", "mission", "archive",
+         "spec", "playbook", "precedent", "preference", "handoff")
+MAX_KEY_CHARS = 120
+MAX_HISTORY_VERSIONS = 20
 MAX_CONTENT_CHARS = 20000
 MAX_SUMMARY_CHARS = 600
 _SECRET_PATTERNS = [
@@ -108,6 +111,66 @@ def _normalize_tags(tags: Any) -> list[str]:
         if tt and tt not in out:
             out.append(tt)
     return out[:20]
+
+
+def _make_payload(*, content, summary, tags, kind, source, importance, created_at,
+                  updated_at, key="", pinned=False, expires_at="", true_since="", history=None):
+    """Construit le JSON compact ; les champs nouveaux restent optionnels (compatibilité)."""
+    payload: dict[str, Any] = {
+        "c": content, "s": summary, "t": tags, "k": kind, "sc": source,
+        "i": importance, "cr": created_at, "up": updated_at,
+    }
+    if key:
+        payload["ky"] = key
+    if pinned:
+        payload["p"] = True
+    if expires_at:
+        payload["e"] = expires_at
+    if true_since:
+        payload["ts"] = true_since
+    if history:
+        payload["h"] = history
+    return payload
+
+
+def _version_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+    """Snapshot d'une version antérieure (sans imbriquer l'historique)."""
+    return {k: v for k, v in payload.items() if k != "h"}
+
+
+def _normalize_key(key: Any) -> str:
+    value = (str(key) if key is not None else "").strip()
+    if len(value) > MAX_KEY_CHARS:
+        raise ValueError(f"Clé trop longue ({len(value)} > {MAX_KEY_CHARS} caractères).")
+    if any(ord(ch) < 32 for ch in value):
+        raise ValueError("Clé invalide.")
+    return value
+
+
+def _parse_iso(value: str, field: str) -> str:
+    """Valide une date/heure ISO et la normalise en UTC YYYY-MM-DDTHH:MM:SSZ."""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    try:
+        text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"{field} invalide (attendu : date ISO, ex. 2026-12-30).") from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _expiry_from_ttl(ttl_days: Any) -> str | None:
+    """None = ne pas modifier ; 0 = sans expiration ; sinon date d'expiration UTC."""
+    if ttl_days is None:
+        return None
+    if type(ttl_days) is not int or ttl_days < 0 or ttl_days > 3650:
+        raise ValueError("ttl_days doit être un entier entre 0 et 3650.")
+    if ttl_days == 0:
+        return ""
+    return (datetime.now(timezone.utc) + timedelta(days=ttl_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class MemoryStore:
@@ -426,6 +489,11 @@ class MemoryStore:
             "last_used_at": row["last_used_at"],
             "use_count": int(row["use_count"] or 0),
             "active": bool(row["active"]),
+            "key": p.get("ky", ""),
+            "pinned": bool(p.get("p", False)),
+            "expires_at": p.get("e", ""),
+            "true_since": p.get("ts", ""),
+            "history_count": len(p.get("h", [])) if isinstance(p.get("h"), list) else 0,
         }
         if include_payload:
             rec["_payload_bytes"] = len(row["payload"] or b"")
@@ -439,7 +507,9 @@ class MemoryStore:
 
     # ------------------------------------------------------------------ write
     def save(self, content: str, summary: str = "", tags: Any = None, scope: str = "project",
-             project: str | None = None, source: str = "", kind: str = "note", importance: int = 3) -> dict[str, Any]:
+             project: str | None = None, source: str = "", kind: str = "note", importance: int = 3,
+             key: Any = "", pinned: bool | None = None, ttl_days: Any = None,
+             true_since: str = "") -> dict[str, Any]:
         content = (content or "").strip()
         if not content:
             raise ValueError("Contenu vide.")
@@ -447,7 +517,13 @@ class MemoryStore:
             raise ValueError(f"Contenu trop long ({len(content)} > {MAX_CONTENT_CHARS} caractères).")
         raw_tags = [tags] if isinstance(tags, str) else list(tags or [])
         tags_list = _normalize_tags(tags if isinstance(tags, str) else raw_tags)
-        for value in (content, summary or "", source or "", *(str(tag) for tag in raw_tags), *tags_list):
+        key = _normalize_key(key)
+        true_since = _parse_iso(true_since, "true_since")
+        expires_at = _expiry_from_ttl(ttl_days)
+        if pinned is not None and type(pinned) is not bool:
+            raise ValueError("pinned doit être un booléen.")
+        for value in (content, summary or "", source or "", key, true_since,
+                      *(str(tag) for tag in raw_tags), *tags_list):
             if contains_secret(value) or _contains_personal_data(value):
                 raise ValueError("Contenu refusé : possible secret ou donnée personnelle. La détection est imparfaite.")
         scope = (scope or "project").strip().lower()
@@ -464,25 +540,74 @@ class MemoryStore:
 
         with self._tx() as con:
             con.execute("BEGIN IMMEDIATE")
+            if key:
+                key_row = None
+                for candidate in con.execute(
+                        "SELECT * FROM entries WHERE scope = ? AND project = ? AND active = 1",
+                        (scope, proj)):
+                    if _unpack(candidate["payload"]).get("ky", "") == key:
+                        key_row = candidate
+                        break
+                if key_row is not None:
+                    old = self._row_to_record(key_row)
+                    old_payload = _unpack(key_row["payload"])
+                    history = list(old_payload.get("h", [])) if isinstance(old_payload.get("h"), list) else []
+                    history.append(_version_snapshot(old_payload))
+                    history = history[-MAX_HISTORY_VERSIONS:]
+                    payload = _make_payload(
+                        content=content, summary=summary or old["summary"],
+                        tags=_normalize_tags(list(old["tags"]) + tags_list),
+                        kind=kind if old["kind"] == "note" else old["kind"],
+                        source=source or old["source"],
+                        importance=max(int(old["importance"]), importance),
+                        created_at=old["created_at"], updated_at=now, key=key,
+                        pinned=(old["pinned"] if pinned is None else pinned),
+                        expires_at=(old["expires_at"] if expires_at is None else expires_at),
+                        true_since=(true_since or old["true_since"]), history=history)
+                    blob, raw_len, mode = _pack(payload)
+                    con.execute(
+                        "UPDATE entries SET payload = ?, content_hash = ?, updated_at = ? WHERE id = ?",
+                        (blob, content_hash, now, old["id"]))
+                    self._audit(con, "save", "updated", old["id"], scope)
+                    updated = self._row_to_record(
+                        con.execute("SELECT * FROM entries WHERE id = ?", (old["id"],)).fetchone())
+                    updated["deduplicated"] = False
+                    updated["updated_by_key"] = True
+                    updated["_storage"] = {
+                        "payload_bytes": len(blob), "json_bytes": raw_len,
+                        "mode": ("raw", "zlib", "lzma")[mode],
+                    }
+                    return updated
             row = con.execute(
                 "SELECT * FROM entries WHERE content_hash = ? AND scope = ? AND project = ? AND active = 1 ORDER BY id LIMIT 1",
                 (content_hash, scope, proj),
             ).fetchone()
             if row is not None:
                 old = self._row_to_record(row)
+                old_payload = _unpack(row["payload"])
                 merged_tags = _normalize_tags(list(old["tags"]) + tags_list)
                 new_summary = summary or old["summary"]
-                payload = {
-                    "c": old["content"], "s": new_summary, "t": merged_tags, "k": kind if old["kind"] == "note" else old["kind"],
-                    "sc": source or old["source"], "i": max(int(old["importance"]), importance), "cr": old["created_at"], "up": now,
-                }
+                old_history = old_payload.get("h")
+                payload = _make_payload(
+                    content=old["content"], summary=new_summary, tags=merged_tags,
+                    kind=kind if old["kind"] == "note" else old["kind"],
+                    source=source or old["source"],
+                    importance=max(int(old["importance"]), importance),
+                    created_at=old["created_at"], updated_at=now, key=key or old["key"],
+                    pinned=(old["pinned"] if pinned is None else pinned),
+                    expires_at=(old["expires_at"] if expires_at is None else expires_at),
+                    true_since=(true_since or old["true_since"]),
+                    history=(old_history if isinstance(old_history, list) else None))
                 blob, _, _ = _pack(payload)
                 con.execute("UPDATE entries SET payload = ?, updated_at = ? WHERE id = ?", (blob, now, old["id"]))
                 self._audit(con, "save", "deduplicated", old["id"], scope)
                 updated = self._row_to_record(con.execute("SELECT * FROM entries WHERE id = ?", (old["id"],)).fetchone())
                 updated["deduplicated"] = True
                 return updated
-            payload = {"c": content, "s": summary, "t": tags_list, "k": kind, "sc": source, "i": importance, "cr": now, "up": now}
+            payload = _make_payload(content=content, summary=summary, tags=tags_list, kind=kind,
+                                    source=source, importance=importance, created_at=now,
+                                    updated_at=now, key=key, pinned=bool(pinned),
+                                    expires_at=expires_at or "", true_since=true_since)
             blob, raw_len, mode = _pack(payload)
             cur = con.execute(
                 "INSERT INTO entries(payload, scope, project, content_hash, created_at, updated_at, active) VALUES (?,?,?,?,?,?,1)",
@@ -539,6 +664,8 @@ class MemoryStore:
             score += c * 1.0 + s * 2.5 + t * 3.0 + (1.5 if term in kind else 0.0)
         score += matched * 2.0
         score += (int(rec.get("importance", 3)) - 3) * 0.35
+        if rec.get("pinned"):
+            score += 0.8
         return score
 
     @staticmethod
@@ -561,24 +688,43 @@ class MemoryStore:
         suffix = "…" if end < len(content) else ""
         return prefix + content[start:end].strip() + suffix
 
-    def _filter(self, recs: Iterable[dict[str, Any]], tags: Any = None, kind: str = "") -> list[dict[str, Any]]:
+    @staticmethod
+    def _is_expired(rec: dict[str, Any], at: str | None = None) -> bool:
+        expires = rec.get("expires_at") or ""
+        if not expires:
+            return False
+        return expires <= (at or now_utc())
+
+    def _filter(self, recs: Iterable[dict[str, Any]], tags: Any = None, kind: str = "",
+                since: str = "", as_of: str = "", include_expired: bool = False) -> list[dict[str, Any]]:
         tag_filter = _normalize_tags(tags)
         kind_filter = (kind or "").strip().lower()
+        since_norm = _parse_iso(since, "since") if (since or "").strip() else ""
+        as_of_norm = _parse_iso(as_of, "as_of") if (as_of or "").strip() else ""
+        cutoff = as_of_norm or now_utc()
         out = []
         for r in recs:
             if kind_filter and r.get("kind") != kind_filter:
                 continue
             if tag_filter and not all(t in r.get("tags", []) for t in tag_filter):
                 continue
+            if not include_expired and r.get("expires_at") and r["expires_at"] <= cutoff:
+                continue
+            if since_norm and (r.get("updated_at") or "") < since_norm:
+                continue
+            if as_of_norm and (r.get("created_at") or "") > as_of_norm:
+                continue
             out.append(r)
         return out
 
-    def search(self, query: str, project: str | None = None, limit: int = 8, tags: Any = None, kind: str = "") -> list[dict[str, Any]]:
+    def search(self, query: str, project: str | None = None, limit: int = 8, tags: Any = None, kind: str = "",
+               since: str = "", as_of: str = "", include_expired: bool = False) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit or 8), 50))
         terms = [t for t in re.findall(r"[a-z0-9_]{2,}", _fold(query or ""))]
         rows = self._visible_rows(project)
         records = [self._row_to_record(r) for r in rows]
-        records = self._filter(records, tags=tags, kind=kind)
+        records = self._filter(records, tags=tags, kind=kind, since=since, as_of=as_of,
+                               include_expired=include_expired)
         if not terms:
             records.sort(key=lambda r: (r.get("updated_at", ""), r["id"]), reverse=True)
             return records[:limit]
@@ -596,12 +742,152 @@ class MemoryStore:
             out.append(r)
         return out
 
-    def recent(self, limit: int = 20, project: str | None = None, tags: Any = None, kind: str = "") -> list[dict[str, Any]]:
+    def recent(self, limit: int = 20, project: str | None = None, tags: Any = None, kind: str = "",
+               since: str = "", as_of: str = "", include_expired: bool = False) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit or 20), 100))
         records = [self._row_to_record(r) for r in self._visible_rows(project)]
-        records = self._filter(records, tags=tags, kind=kind)
-        records.sort(key=lambda r: (r.get("updated_at", ""), r["id"]), reverse=True)
+        records = self._filter(records, tags=tags, kind=kind, since=since, as_of=as_of,
+                               include_expired=include_expired)
+        records.sort(key=lambda r: (r.get("pinned", False), r.get("updated_at", ""), r["id"]), reverse=True)
         return records[:limit]
+
+    def update(self, entry_id: Any, content: str | None = None, summary: str | None = None,
+               tags: Any = None, kind: str = "", importance: int = 0,
+               pinned: bool | None = None, true_since: str | None = None,
+               ttl_days: Any = None, project: str | None = None) -> dict[str, Any] | None:
+        """Corrige une entrée visible par son id en conservant l'historique des versions."""
+        eid = self._normalize_id(entry_id)
+        cond, params = self._visibility(project)
+        if pinned is not None and type(pinned) is not bool:
+            raise ValueError("pinned doit être un booléen.")
+        expires_at = _expiry_from_ttl(ttl_days)
+        ts_norm = _parse_iso(true_since, "true_since") if (true_since or "").strip() else None
+        if content is not None:
+            content = content.strip()
+            if not content:
+                raise ValueError("Contenu vide.")
+            if len(content) > MAX_CONTENT_CHARS:
+                raise ValueError(f"Contenu trop long ({len(content)} > {MAX_CONTENT_CHARS} caractères).")
+        if summary is not None and len(summary) > MAX_SUMMARY_CHARS:
+            raise ValueError(f"Résumé trop long ({len(summary)} > {MAX_SUMMARY_CHARS} caractères).")
+        raw_tags = ([tags] if isinstance(tags, str) else list(tags or [])) if tags is not None else []
+        tags_list = _normalize_tags(tags if isinstance(tags, str) else raw_tags) if tags is not None else None
+        checked_values = ([content] if content else []) + ([summary] if summary else []) + [
+            *(str(tag) for tag in raw_tags), *(tags_list or [])
+        ]
+        for value in checked_values:
+            if contains_secret(value) or _contains_personal_data(value):
+                raise ValueError("Contenu refusé : possible secret ou donnée personnelle. La détection est imparfaite.")
+        new_kind = (kind or "").strip().lower()
+        if new_kind and new_kind not in KINDS:
+            raise ValueError(f"kind invalide : {kind!r}")
+        with self._tx() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(f"SELECT * FROM entries WHERE id = ? AND {cond}", [eid, *params]).fetchone()
+            if row is None:
+                return None
+            old = self._row_to_record(row)
+            old_payload = _unpack(row["payload"])
+            history = list(old_payload.get("h", [])) if isinstance(old_payload.get("h"), list) else []
+            history.append(_version_snapshot(old_payload))
+            history = history[-MAX_HISTORY_VERSIONS:]
+            now = now_utc()
+            new_content = content if content is not None else old["content"]
+            payload = _make_payload(
+                content=new_content,
+                summary=(summary.strip() if summary is not None else old["summary"]),
+                tags=(_normalize_tags(list(old["tags"]) + tags_list) if tags_list is not None else old["tags"]),
+                kind=(new_kind or old["kind"]),
+                source=old["source"],
+                importance=(max(1, min(int(importance), 5)) if importance else old["importance"]),
+                created_at=old["created_at"], updated_at=now, key=old["key"],
+                pinned=(old["pinned"] if pinned is None else pinned),
+                expires_at=(old["expires_at"] if expires_at is None else expires_at),
+                true_since=(old["true_since"] if ts_norm is None else ts_norm),
+                history=history)
+            blob, _, _ = _pack(payload)
+            new_hash = hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+            con.execute("UPDATE entries SET payload = ?, content_hash = ?, updated_at = ? WHERE id = ?",
+                        (blob, new_hash, now, eid))
+            self._audit(con, "update", "updated", eid, row["scope"])
+            return self._row_to_record(con.execute("SELECT * FROM entries WHERE id = ?", (eid,)).fetchone())
+
+    def history(self, entry_id: Any, project: str | None = None) -> dict[str, Any] | None:
+        """Renvoie l'entrée active et ses versions antérieures (de la plus ancienne à la plus récente)."""
+        eid = self._normalize_id(entry_id)
+        cond, params = self._visibility(project)
+        with self._tx() as con:
+            row = con.execute(f"SELECT * FROM entries WHERE id = ? AND {cond}", [eid, *params]).fetchone()
+        if row is None:
+            return None
+        rec = self._row_to_record(row)
+        payload = _unpack(row["payload"])
+        versions = []
+        raw_history = payload.get("h", [])
+        if isinstance(raw_history, list):
+            for snap in raw_history:
+                if not isinstance(snap, dict):
+                    continue
+                versions.append({
+                    "content": snap.get("c", ""), "summary": snap.get("s", ""),
+                    "tags": list(snap.get("t", [])), "kind": snap.get("k", "note"),
+                    "source": snap.get("sc", ""), "importance": int(snap.get("i", 3)),
+                    "created_at": snap.get("cr", ""), "updated_at": snap.get("up", ""),
+                    "key": snap.get("ky", ""), "pinned": bool(snap.get("p", False)),
+                    "expires_at": snap.get("e", ""), "true_since": snap.get("ts", ""),
+                })
+        return {"entry": rec, "versions": versions}
+
+    def related(self, entity: str, hops: int = 1, limit: int = 20,
+                project: str | None = None) -> list[dict[str, Any]]:
+        """Entrées reliées à une entité (tag, clé ou texte) par partage de tags."""
+        token = _fold((entity or "").strip())
+        if not token:
+            raise ValueError("Entité requise.")
+        if len(token) > 80:
+            raise ValueError("Entité trop longue (80 caractères max).")
+        hops = max(1, min(int(hops or 1), 3))
+        limit = max(1, min(int(limit or 20), 20))
+        records = [self._row_to_record(r) for r in self._visible_rows(project)]
+        records = [r for r in records if not self._is_expired(r)]
+        folded_tags = {r["id"]: [_fold(t) for t in r.get("tags", [])] for r in records}
+        direct = set()
+        for r in records:
+            if (token in folded_tags[r["id"]] or _fold(r.get("key", "")) == token
+                    or _fold(r.get("content", "")).find(token) >= 0):
+                direct.add(r["id"])
+                continue
+        dist: dict[int, int] = {rid: 0 for rid in direct}
+        shared: dict[int, set[str]] = {rid: set() for rid in direct}
+        frontier = list(direct)
+        for hop in range(1, hops + 1):
+            next_frontier = []
+            for rid in frontier:
+                base = next(r for r in records if r["id"] == rid)
+                base_tags = set(folded_tags[rid])
+                if not base_tags:
+                    continue
+                for r in records:
+                    if r["id"] in dist:
+                        continue
+                    common = base_tags & set(folded_tags[r["id"]])
+                    if common:
+                        dist[r["id"]] = hop
+                        shared[r["id"]] = common
+                        next_frontier.append(r["id"])
+            frontier = next_frontier
+            if not frontier:
+                break
+        out = []
+        for r in records:
+            if r["id"] not in dist:
+                continue
+            item = dict(r)
+            item["hop"] = dist[r["id"]]
+            item["shared_tags"] = sorted(shared.get(r["id"], set()))
+            out.append(item)
+        out.sort(key=lambda r: (r["hop"], r["id"]))
+        return out[:limit]
 
     def forget(self, entry_id: Any, project: str | None = None, hard: bool = False) -> dict[str, Any]:
         eid = self._normalize_id(entry_id)

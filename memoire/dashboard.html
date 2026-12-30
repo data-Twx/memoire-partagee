@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mémoire partagée — atlas</title>
+<style>
+:root{
+  --paper:#f3efe6; --card:#fbfaf6; --ink:#1d2721; --muted:#737a6f;
+  --line:#dad5c6; --line-strong:#c4beac;
+  --green:#3f6652; --clay:#c06b4a; --honey:#d6ae57;
+  --serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;
+  --sans:"Avenir Next",Avenir,"Segoe UI",system-ui,sans-serif;
+  --shadow:0 1px 0 rgba(29,39,33,.04), 0 22px 44px -34px rgba(29,39,33,.45);
+}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{
+  color:var(--ink); font-family:var(--sans); font-size:15px; line-height:1.5;
+  background:
+    radial-gradient(1100px 600px at 88% -10%, rgba(192,107,74,.12), transparent 60%),
+    radial-gradient(900px 500px at -10% 110%, rgba(63,102,82,.12), transparent 60%),
+    var(--paper);
+  -webkit-font-smoothing:antialiased;
+}
+button,input,select,textarea{font:inherit;color:inherit}
+a{color:inherit}
+header.top{
+  display:flex;align-items:center;gap:26px;flex-wrap:wrap;
+  padding:20px max(3.5vw,20px); border-bottom:1px solid var(--line);
+  position:sticky;top:0;z-index:20;
+  background:rgba(243,239,230,.86); backdrop-filter:blur(12px);
+}
+.brand{display:flex;align-items:center;gap:12px}
+.mark{
+  width:36px;height:36px;border-radius:50%;border:1px solid var(--ink);
+  display:grid;place-items:center;font-family:var(--serif);font-style:italic;font-size:19px;
+  background:var(--card);
+}
+.brand strong{display:block;font-family:var(--serif);font-weight:500;font-size:18px;letter-spacing:.01em}
+.brand small{display:block;color:var(--muted);font-size:11px;letter-spacing:.14em;text-transform:uppercase}
+.tabs{display:flex;gap:24px;margin-left:auto;flex-wrap:wrap}
+.tabs button{
+  background:none;border:0;cursor:pointer;padding:6px 0;position:relative;
+  font-size:11px;letter-spacing:.17em;text-transform:uppercase;color:var(--muted);
+}
+.tabs button:hover{color:var(--ink)}
+.tabs button.active{color:var(--ink)}
+.tabs button.active::after{content:"";position:absolute;left:0;right:0;bottom:0;height:1px;background:var(--ink)}
+main{max-width:1260px;margin:0 auto;padding:26px max(3vw,16px) 90px;display:flex;flex-direction:column;gap:22px}
+.card{background:rgba(251,250,246,.82);border:1px solid var(--line);border-radius:16px;padding:22px;box-shadow:var(--shadow)}
+.eyebrow{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--muted);margin-bottom:12px}
+h2{font-family:var(--serif);font-weight:500;font-size:22px;margin:0}
+h3{font-family:var(--serif);font-weight:500;font-size:17px;margin:0}
+.muted{color:var(--muted)}
+.hero-grid{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr);gap:22px}
+.stack{display:flex;flex-direction:column;gap:22px}
+@media (max-width:900px){.hero-grid{grid-template-columns:1fr}}
+.constellation{position:relative;display:grid;place-items:center;min-height:330px}
+svg.orbit{width:100%;max-height:400px;overflow:visible}
+.ring{fill:none;stroke:var(--line);stroke-width:1;stroke-dasharray:2 7}
+.ring.soft{opacity:.55}
+.node{cursor:pointer}
+.node circle{transition:transform .2s ease;transform-box:fill-box;transform-origin:center}
+.node:hover circle{transform:scale(1.12)}
+.node text{font-family:var(--sans);font-size:10.5px;fill:var(--muted);letter-spacing:.03em}
+.constellation-center{position:absolute;text-align:center;pointer-events:none}
+.constellation-center strong{display:block;font-family:var(--serif);font-weight:400;font-size:52px;line-height:1;letter-spacing:-.03em}
+.constellation-center span{font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--muted)}
+.legend{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.chip{
+  display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border:1px solid var(--line);
+  border-radius:999px;background:rgba(255,255,255,.55);font-size:12px;cursor:pointer;
+}
+.chip .dot{width:7px;height:7px;border-radius:50%}
+.chip.active{border-color:var(--ink);background:var(--ink);color:var(--paper)}
+.chip.static{cursor:default}
+.big-number{font-family:var(--serif);font-weight:400;font-size:clamp(54px,8vw,100px);line-height:.9;letter-spacing:-.04em}
+.big-number em{color:var(--clay);font-style:normal}
+.kind-row{display:grid;grid-template-columns:92px 1fr 28px;align-items:center;gap:10px;margin:9px 0;font-size:12px}
+.kind-row .track{height:5px;border-radius:9px;background:var(--line);overflow:hidden}
+.kind-row .fill{height:100%;background:var(--green);border-radius:9px}
+.kind-row .val{text-align:right;color:var(--muted)}
+.recent-item{display:flex;gap:12px;padding:12px 0;border-top:1px solid var(--line);cursor:pointer}
+.recent-item:first-of-type{border-top:0}
+.recent-item:hover .recent-title{text-decoration:underline}
+.recent-title{font-family:var(--serif);font-size:15px}
+.meta-line{font-size:11px;color:var(--muted);letter-spacing:.05em}
+.toolbar{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.searchbox{flex:1;min-width:220px;position:relative}
+.searchbox input{width:100%;padding:13px 16px;border-radius:12px;border:1px solid var(--line-strong);background:rgba(255,255,255,.65);font-size:15px}
+.searchbox input:focus{outline:2px solid rgba(63,102,82,.35);outline-offset:1px}
+.entry-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(268px,1fr));gap:15px}
+.entry{
+  --c:var(--green); position:relative;background:var(--card);border:1px solid var(--line);border-radius:13px;
+  padding:16px 16px 14px 20px;cursor:pointer;transition:transform .16s ease,border-color .16s ease,box-shadow .16s ease;
+  overflow:hidden;
+}
+.entry::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--c)}
+.entry:hover{transform:translateY(-2px);border-color:var(--line-strong);box-shadow:0 16px 30px -24px rgba(29,39,33,.45)}
+.entry .topline{display:flex;justify-content:space-between;gap:8px;align-items:baseline;margin-bottom:6px}
+.entry .kind{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted)}
+.entry .pin{color:var(--honey);font-size:13px}
+.entry .title{font-family:var(--serif);font-size:16px;line-height:1.3;margin:2px 0 8px;overflow-wrap:anywhere}
+.entry .body{font-size:12.5px;color:#37443b;line-height:1.55;overflow-wrap:anywhere}
+.tags{display:flex;flex-wrap:wrap;gap:5px;margin-top:10px}
+.tag{font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(63,102,82,.09);color:#2f4f3f}
+.tag.alt{background:rgba(192,107,74,.1);color:#8d4a32}
+.empty{padding:40px 20px;text-align:center;color:var(--muted);font-family:var(--serif);font-size:17px}
+.form-grid{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
+.field{display:flex;flex-direction:column;gap:5px;min-width:150px;flex:1}
+.field label{font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+.field input,.field select,.field textarea{
+  border:1px solid var(--line-strong);background:rgba(255,255,255,.65);border-radius:10px;padding:9px 11px;
+}
+.field textarea{resize:vertical;min-height:64px}
+.swatches{display:flex;gap:7px;flex-wrap:wrap}
+.swatch{width:24px;height:24px;border-radius:50%;border:2px solid transparent;cursor:pointer;padding:0}
+.swatch.active{border-color:var(--ink)}
+.btn{
+  border:1px solid var(--ink);background:transparent;padding:9px 14px;border-radius:999px;cursor:pointer;
+  font-size:12px;letter-spacing:.04em;transition:.15s ease;
+}
+.btn:hover{background:rgba(29,39,33,.06)}
+.btn.primary{background:var(--ink);color:var(--paper)}
+.btn.primary:hover{opacity:.88}
+.btn.ghost{border-color:var(--line-strong);color:var(--muted)}
+.btn.danger{border-color:rgba(192,107,74,.55);color:#9a4a2e}
+.btn.small{padding:5px 10px;font-size:11px}
+.project-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:15px}
+.project-card{position:relative;padding-top:28px}
+.project-card::before{content:"";position:absolute;left:0;top:0;right:0;height:6px;border-radius:16px 16px 0 0;background:var(--c,var(--green))}
+.project-card h3{margin-bottom:4px;overflow-wrap:anywhere}
+.project-card .count{font-family:var(--serif);font-size:26px;line-height:1}
+.two-col{display:grid;grid-template-columns:minmax(0,.85fr) minmax(0,1.15fr);gap:22px;align-items:start}
+@media (max-width:960px){.two-col{grid-template-columns:1fr}}
+.group-card{
+  border:1px solid var(--line);border-radius:13px;padding:15px;background:var(--card);margin-bottom:12px;cursor:pointer;
+  transition:.15s ease;
+}
+.group-card:hover{border-color:var(--line-strong)}
+.group-card.selected{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink) inset}
+.group-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.member-input{display:flex;gap:6px;margin-top:10px}
+.member-input input{flex:1;border:1px solid var(--line-strong);border-radius:999px;padding:6px 10px;font-size:12px;background:rgba(255,255,255,.6)}
+.matrix-wrap{overflow-x:auto;padding-bottom:4px}
+table.matrix{border-collapse:separate;border-spacing:6px;font-size:12px}
+table.matrix th{font-weight:500;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);text-align:left;padding:0 4px 4px;white-space:nowrap}
+table.matrix th.rot{max-width:120px;white-space:normal;vertical-align:bottom;line-height:1.25}
+.perm{
+  border:1px dashed var(--line-strong);background:transparent;border-radius:9px;padding:6px 10px;cursor:pointer;
+  min-width:66px;font-size:11px;letter-spacing:.02em;white-space:nowrap;
+}
+.perm[data-perm="read"]{background:rgba(63,102,82,.12);border:1px solid rgba(63,102,82,.45);color:#2f5342}
+.perm[data-perm="write"]{background:rgba(214,174,87,.2);border:1px solid rgba(160,123,36,.45);color:#6a4f14}
+.perm[data-perm="admin"]{background:var(--ink);border:1px solid var(--ink);color:var(--paper)}
+.perm:hover{filter:brightness(.96)}
+.drawer-veil{position:fixed;inset:0;background:rgba(29,39,33,.18);backdrop-filter:blur(2px);opacity:0;pointer-events:none;transition:.2s;z-index:30}
+.drawer-veil.open{opacity:1;pointer-events:auto}
+.drawer{
+  position:fixed;top:0;right:0;bottom:0;width:min(540px,94vw);background:var(--card);border-left:1px solid var(--line);
+  padding:26px 26px 40px;overflow:auto;transform:translateX(102%);transition:transform .25s cubic-bezier(.2,.7,.2,1);z-index:31;
+  box-shadow:-24px 0 60px -40px rgba(29,39,33,.45);
+}
+.drawer.open{transform:none}
+.drawer-close{position:absolute;top:16px;right:18px;border:0;background:none;font-size:22px;line-height:1;cursor:pointer;color:var(--muted)}
+.drawer h2{font-size:24px;margin:8px 0 6px;padding-right:30px}
+.drawer .full-content{white-space:pre-wrap;font-size:13.5px;line-height:1.65;background:rgba(243,239,230,.7);border:1px solid var(--line);border-radius:12px;padding:14px;margin:14px 0;overflow-wrap:anywhere}
+.meta-table{display:grid;grid-template-columns:110px 1fr;gap:6px 12px;font-size:12px;margin:12px 0}
+.meta-table dt{color:var(--muted);letter-spacing:.06em;text-transform:uppercase;font-size:10px;padding-top:2px}
+.meta-table dd{margin:0;overflow-wrap:anywhere}
+.toast{
+  position:fixed;left:50%;bottom:24px;transform:translate(-50%,20px);background:var(--ink);color:var(--paper);
+  padding:11px 18px;border-radius:999px;font-size:13px;opacity:0;pointer-events:none;transition:.22s;z-index:40;
+}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+footer.note{max-width:1260px;margin:0 auto;padding:0 max(3vw,16px) 36px;color:var(--muted);font-size:11px;line-height:1.6}
+.subhead{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.divider{height:1px;background:var(--line);margin:18px 0}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="mark">M</span>
+    <div><strong>Mémoire partagée</strong><small id="version-label">atlas local</small></div>
+  </div>
+  <nav class="tabs" id="tabs">
+    <button data-view="overview" class="active">Vue</button>
+    <button data-view="entries">Mémoires</button>
+    <button data-view="projects">Projets</button>
+    <button data-view="access">Accès</button>
+  </nav>
+</header>
+<main id="view"><div class="empty">Chargement…</div></main>
+<footer class="note">
+  Dashboard local en lecture seule sur la base des mémoires. Projets, groupes et autorisations sont une politique de visibilité locale ; ce n'est pas une authentification. Écoute limitée à 127.0.0.1.
+</footer>
+<div class="drawer-veil" id="veil"></div>
+<aside class="drawer" id="drawer" aria-hidden="true"></aside>
+<div class="toast" id="toast"></div>
+<script>
+const PALETTE = ["#3f6652","#c06b4a","#d6ae57","#6f7fa0","#8b6aa8","#4f8b8c","#a45a6c"];
+const KINDS = ["note","decision","convention","interface","test","piege","mission","archive","spec","playbook","precedent","preference","handoff"];
+const PERM_LABELS = {none:"—", read:"lire", write:"écrire", admin:"admin"};
+const PERM_CYCLE = ["none","read","write","admin"];
+const S = {overview:null, access:null, view:"overview", filters:{project:"",kind:"",q:""},
+           list:[], group:"", groupPreview:null, entry:null, newColor:PALETTE[0], qTimer:null};
+
+const $ = sel => document.querySelector(sel);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+function toast(msg){ const el=$("#toast"); el.textContent=msg; el.classList.add("show"); clearTimeout(el._t); el._t=setTimeout(()=>el.classList.remove("show"), 2600); }
+async function api(method, path, body){
+  const opts = {method, headers:{}};
+  if (body !== undefined){ opts.headers["Content-Type"]="application/json"; opts.body=JSON.stringify(body); }
+  const res = await fetch(path, opts);
+  let data = null;
+  try { data = await res.json(); } catch(e){ data = {error:"Réponse illisible"}; }
+  if (!res.ok) throw new Error(data && data.error ? data.error : ("Erreur "+res.status));
+  return data;
+}
+function fmtDate(v){ if(!v) return "—"; const d=v.slice(0,10); return d; }
+function projectColor(name){
+  const p = (S.access?.projects||[]).find(x=>x.name===name);
+  if (p && p.color) return p.color;
+  let h=0; for (const c of String(name||"")) h=(h*31+c.charCodeAt(0))>>>0;
+  return PALETTE[h % PALETTE.length];
+}
+function countForProject(name){
+  const row=(S.overview?.memory_projects||[]).find(x=>x.project===name);
+  return row ? row.count : 0;
+}
+function titleOf(e){ return e.summary || (e.content||"").split("\n")[0].slice(0,90) || e.ref; }
+
+/* ---------------- overview */
+function constellationSVG(projects){
+  const cx=200, cy=200, R=166;
+  const items = projects.slice(0, 14);
+  const max = Math.max(1, ...items.map(p=>p.count));
+  let out = `<svg class="orbit" viewBox="0 0 400 400" role="img" aria-label="Constellation des projets">`;
+  for (const [r, soft] of [[R,""],[R*.66,"soft"],[R*.33,"soft"]]) {
+    out += `<circle class="ring ${soft}" cx="${cx}" cy="${cy}" r="${r}"/>`;
+  }
+  items.forEach((p,i) => {
+    const angle = -Math.PI/2 + (2*Math.PI*i/Math.max(1, items.length));
+    const rr = R * (0.55 + 0.45 * Math.sqrt(p.count/max));
+    const x = cx + rr*Math.cos(angle), y = cy + rr*Math.sin(angle);
+    const rad = 7 + 11*Math.sqrt(p.count/max);
+    const color = projectColor(p.project);
+    const label = p.project.length > 16 ? p.project.slice(0,15)+"…" : p.project;
+    out += `<g class="node" data-project="${esc(p.project)}">
+      <title>${esc(p.project)} — ${p.count} fait(s)</title>
+      <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${rad.toFixed(1)}" fill="${esc(color)}" opacity=".9"/>
+      <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${(rad+4).toFixed(1)}" fill="none" stroke="${esc(color)}" opacity=".25"/>
+      <text x="${x.toFixed(1)}" y="${(y+rad+15).toFixed(1)}" text-anchor="middle">${esc(label)}</text>
+    </g>`;
+  });
+  if (!items.length) out += `<text x="200" y="206" text-anchor="middle" fill="#737a6f" font-size="13">aucun projet actif</text>`;
+  out += `</svg>`;
+  return out;
+}
+function renderOverview(){
+  const o=S.overview; if(!o) return `<div class="empty">Chargement…</div>`;
+  const st=o.stats;
+  const projects=o.memory_projects||[];
+  const kinds=Object.entries(st.by_kind||{}).sort((a,b)=>b[1]-a[1]);
+  const maxKind=Math.max(1,...kinds.map(k=>k[1]));
+  const recent=(o.recent||[]).map(e=>`
+    <div class="recent-item" data-entry="${e.id}">
+      <span class="dot" style="width:8px;height:8px;border-radius:50%;background:${projectColor(e.project)};margin-top:7px;flex:none"></span>
+      <div>
+        <div class="recent-title">${e.pinned?'★ ':''}${esc(titleOf(e))}</div>
+        <div class="meta-line">${esc(e.ref)} · ${esc(e.project||"global")} · ${esc(e.kind)} · ${fmtDate(e.updated_at)}</div>
+      </div>
+    </div>`).join("") || `<div class="empty">Aucune mémoire pour le moment.</div>`;
+  return `
+  <section class="hero-grid">
+    <article class="card">
+      <div class="eyebrow">Constellation</div>
+      <div class="constellation">
+        ${constellationSVG(projects)}
+        <div class="constellation-center"><strong>${st.entries_active}</strong><span>faits actifs</span></div>
+      </div>
+      <div class="legend">
+        ${projects.slice(0,10).map(p=>`<button class="chip" data-project="${esc(p.project)}"><span class="dot" style="background:${projectColor(p.project)}"></span>${esc(p.project)} · ${p.count}</button>`).join("")}
+      </div>
+    </article>
+    <div class="stack">
+      <article class="card">
+        <div class="eyebrow">Mémoire vivante</div>
+        <div class="big-number">${st.entries_active}<em>.</em></div>
+        <div class="muted" style="font-size:12px;margin-top:8px">${projects.length} projet${projects.length>1?'s':''} · ${st.entries_total} entrées totales · ${st.payload_bytes} octets compressés</div>
+      </article>
+      <article class="card">
+        <div class="eyebrow">Par type</div>
+        ${kinds.length ? kinds.map(([k,c])=>`
+          <div class="kind-row"><span>${esc(k)}</span><div class="track"><div class="fill" style="width:${Math.round(100*c/maxKind)}%"></div></div><span class="val">${c}</span></div>
+        `).join("") : `<div class="muted" style="font-size:12px">—</div>`}
+      </article>
+      <article class="card">
+        <div class="eyebrow">Derniers dépôts</div>
+        ${recent}
+      </article>
+    </div>
+  </section>
+  <section class="card">
+    <div class="subhead"><h2>Accès en un regard</h2><span class="muted" style="font-size:11px">${(S.access.groups||[]).length} groupe(s) · ${(S.access.projects||[]).length} projet(s)</span></div>
+    ${miniMatrix()}
+  </section>`;
+}
+function miniMatrix(){
+  const groups=S.access.groups||[], projects=S.access.projects||[];
+  if(!groups.length || !projects.length) return `<div class="empty" style="padding:22px">Créez des groupes et des projets dans l'onglet Accès.</div>`;
+  let rows="";
+  for(const g of groups){
+    rows += `<tr><th style="text-align:left;font-size:11px;padding-right:10px">${esc(g.name)}</th>`;
+    for(const p of projects){
+      const perm=g.grants[p.id]||"none";
+      rows += `<td style="padding:4px 8px"><span style="display:inline-block;width:12px;height:12px;border-radius:50%;background:${perm==='none'?'transparent':perm==='read'?'rgba(63,102,82,.35)':perm==='write'?'rgba(214,174,87,.55)':'var(--ink)'};border:1px solid ${perm==='none'?'var(--line-strong)':'transparent'}"></span></td>`;
+    }
+    rows += `</tr>`;
+  }
+  return `<table class="matrix"><tr><th></th>${projects.map(p=>`<th class="rot" title="${esc(p.name)}">${esc(p.name)}</th>`).join("")}</tr>${rows}</table>`;
+}
+
+/* ---------------- entries */
+function renderEntriesShell(){
+  const projects = [...new Set([...(S.overview?.memory_projects||[]).map(p=>p.project), ...(S.access?.projects||[]).map(p=>p.name)])].filter(Boolean);
+  const f=S.filters;
+  return `
+  <section class="card">
+    <div class="toolbar">
+      <div class="searchbox"><input id="q" type="search" placeholder="Chercher un fait, un tag, une clé…" value="${esc(f.q)}"></div>
+      <select id="kind-filter" class="btn ghost" style="border-radius:999px;padding:8px 12px" aria-label="Type">
+        <option value="">tous les types</option>
+        ${KINDS.map(k=>`<option value="${k}" ${f.kind===k?'selected':''}>${k}</option>`).join("")}
+      </select>
+    </div>
+    <div class="legend" style="margin-top:14px">
+      <button class="chip ${!f.project?'active':''}" data-filter-project="">tous</button>
+      ${projects.map(p=>`<button class="chip ${f.project===p?'active':''}" data-filter-project="${esc(p)}"><span class="dot" style="background:${projectColor(p)}"></span>${esc(p)}</button>`).join("")}
+    </div>
+  </section>
+  <section id="entry-list"></section>`;
+}
+function entryCard(e){
+  const tags=(e.tags||[]).slice(0,5).map(t=>`<span class="tag">${esc(t)}</span>`).join("");
+  return `<article class="entry" data-entry="${e.id}" style="--c:${projectColor(e.project)}">
+    <div class="topline">
+      <span class="kind">${esc(e.kind)} · ${esc(e.ref)}</span>
+      <span class="pin">${e.pinned?'★':''}</span>
+    </div>
+    <div class="title">${esc(titleOf(e))}</div>
+    <div class="body">${esc(e.content || "")}</div>
+    <div class="tags">${tags}${e.key?`<span class="tag alt">${esc(e.key)}</span>`:''}</div>
+    <div class="meta-line" style="margin-top:10px">${esc(e.project||"global")} · ${fmtDate(e.updated_at)}${e.history_count?` · ${e.history_count} version(s)`:''}</div>
+  </article>`;
+}
+function renderEntryList(){
+  const el=$("#entry-list"); if(!el) return;
+  if(!S.list.length){ el.innerHTML=`<div class="card"><div class="empty">Aucun fait ne correspond à cette vue.</div></div>`; return; }
+  el.innerHTML=`<div class="entry-grid">${S.list.map(entryCard).join("")}</div>`;
+}
+
+/* ---------------- projects */
+function renderProjects(){
+  const reg=S.access.projects||[];
+  const mem=S.overview?.memory_projects||[];
+  const registeredNames=new Set(reg.map(p=>p.name));
+  const unregistered=mem.filter(p=>!registeredNames.has(p.project));
+  const swatches=PALETTE.map(c=>`<button type="button" class="swatch ${S.newColor===c?'active':''}" data-color="${c}" style="background:${c}" aria-label="couleur ${c}"></button>`).join("");
+  return `
+  <section class="card">
+    <div class="subhead"><h2>Nouveau projet</h2><span class="muted" style="font-size:11px">le nom correspond au champ project des mémoires</span></div>
+    <form id="project-form" class="form-grid">
+      <div class="field"><label>Nom / clé projet</label><input name="name" placeholder="ex. /projets/alpha ou client-dupont" required maxlength="80"></div>
+      <div class="field" style="flex:2"><label>Description</label><input name="description" placeholder="à quoi sert ce projet ?" maxlength="300"></div>
+      <div class="field" style="flex:none"><label>Couleur</label><div class="swatches">${swatches}</div></div>
+      <button class="btn primary" type="submit">Créer le projet</button>
+    </form>
+  </section>
+  <section>
+    <div class="subhead"><h2>Projets enregistrés</h2><span class="muted" style="font-size:11px">${reg.length} projet(s)</span></div>
+    ${reg.length ? `<div class="project-grid">${reg.map(p=>`
+      <article class="card project-card" style="--c:${esc(p.color||projectColor(p.name))}">
+        <div class="topline" style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
+          <h3>${esc(p.name)}</h3>
+          <span class="count">${countForProject(p.name)}</span>
+        </div>
+        <div class="muted" style="font-size:12px;min-height:18px">${esc(p.description||"")}</div>
+        <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn small ghost" data-open-project="${esc(p.name)}">Voir les faits</button>
+          <button class="btn small danger" data-delete-project="${esc(p.id)}">Supprimer</button>
+        </div>
+      </article>`).join("")}</div>` : `<div class="card"><div class="empty">Aucun projet enregistré.</div></div>`}
+  </section>
+  ${unregistered.length ? `<section class="card">
+    <div class="eyebrow">Présents dans la mémoire, pas encore enregistrés</div>
+    <div class="legend">${unregistered.map(p=>`<button class="chip" data-register-project="${esc(p.project)}"><span class="dot" style="background:${projectColor(p.project)}"></span>${esc(p.project)} · ${p.count} <strong>+</strong></button>`).join("")}</div>
+  </section>` : ""}`;
+}
+
+/* ---------------- access */
+function renderAccess(){
+  const groups=S.access.groups||[], projects=S.access.projects||[];
+  if(!S.group && groups.length) S.group=groups[0].id;
+  const groupCards = groups.length ? groups.map(g=>`
+    <div class="group-card ${S.group===g.id?'selected':''}" data-select-group="${g.id}">
+      <div class="group-head"><h3>${esc(g.name)}</h3><button class="btn small danger" data-delete-group="${g.id}">✕</button></div>
+      ${g.description?`<div class="muted" style="font-size:12px;margin-top:2px">${esc(g.description)}</div>`:''}
+      <div class="tags" style="margin-top:9px">
+        ${(g.members||[]).map(m=>`<span class="tag">${esc(m)} <a href="#" data-remove-member="${esc(g.id)}|${esc(m)}" style="text-decoration:none;opacity:.6" title="retirer">×</a></span>`).join("") || `<span class="muted" style="font-size:11px">aucun membre</span>`}
+      </div>
+      <form class="member-input" data-member-form="${g.id}"><input name="member" placeholder="ajouter un membre…" maxlength="120"><button class="btn small" type="submit">+</button></form>
+    </div>`).join("") : `<div class="empty">Aucun groupe.</div>`;
+  const matrix = (groups.length && projects.length) ? `<div class="matrix-wrap"><table class="matrix">
+    <tr><th></th>${projects.map(p=>`<th class="rot">${esc(p.name)}</th>`).join("")}</tr>
+    ${groups.map(g=>`<tr><td style="font-family:var(--serif);font-size:13px;padding-right:10px;white-space:nowrap">${esc(g.name)}</td>${projects.map(p=>{
+      const perm=g.grants[p.id]||"none";
+      return `<td><button class="perm" data-grant-group="${g.id}" data-grant-project="${p.id}" data-perm="${perm}" title="cliquer pour changer">${PERM_LABELS[perm]}</button></td>`;
+    }).join("")}</tr>`).join("")}
+  </table></div>` : `<div class="empty">Créez au moins un groupe et un projet pour gérer les accès.</div>`;
+  const selected = groups.find(g=>g.id===S.group);
+  const preview = S.groupPreview;
+  const previewHTML = selected ? `
+    <div class="divider"></div>
+    <div class="subhead"><h3>Aperçu pour « ${esc(selected.name)} »</h3><span class="muted" style="font-size:11px">global + projets autorisés</span></div>
+    ${preview ? (preview.entries.length ? `<div class="entry-grid">${preview.entries.map(entryCard).join("")}</div>` : `<div class="empty">Aucun fait visible pour ce groupe.</div>`) : `<div class="muted">Chargement…</div>`}
+  ` : "";
+  return `
+  <div class="two-col">
+    <section class="card">
+      <div class="subhead"><h2>Groupes</h2><span class="muted" style="font-size:11px">${groups.length}</span></div>
+      <form id="group-form" class="form-grid" style="margin-bottom:16px">
+        <div class="field"><label>Nouveau groupe</label><input name="name" placeholder="ex. cabinet-avocat" required maxlength="80"></div>
+        <div class="field"><label>Description</label><input name="description" placeholder="optionnel" maxlength="300"></div>
+        <button class="btn primary" type="submit">Créer</button>
+      </form>
+      ${groupCards}
+    </section>
+    <section class="card">
+      <div class="subhead"><h2>Matrice d'accès</h2><span class="muted" style="font-size:11px">cliquer : — → lire → écrire → admin → —</span></div>
+      ${matrix}
+      ${previewHTML}
+    </section>
+  </div>`;
+}
+
+/* ---------------- render & events */
+function render(){
+  const v=$("#view");
+  $("#version-label").textContent = "atlas local · v" + (S.overview?.version || "");
+  document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("active", b.dataset.view===S.view));
+  if(S.view==="overview") v.innerHTML=renderOverview();
+  else if(S.view==="entries"){ v.innerHTML=renderEntriesShell(); renderEntryList(); bindSearch(); }
+  else if(S.view==="projects") v.innerHTML=renderProjects();
+  else if(S.view==="access") v.innerHTML=renderAccess();
+  if(S.entry) renderDrawer();
+}
+function bindSearch(){
+  const q=$("#q"); if(!q) return;
+  q.addEventListener("input", ()=>{ S.filters.q=q.value; clearTimeout(S.qTimer); S.qTimer=setTimeout(async()=>{ try{ await loadList(); renderEntryList(); }catch(e){ toast(e.message); } }, 180); });
+  const kind=$("#kind-filter");
+  if(kind) kind.addEventListener("change", async()=>{ S.filters.kind=kind.value; try{ await loadList(); renderEntryList(); }catch(e){ toast(e.message); } });
+}
+async function loadList(){
+  const params=new URLSearchParams();
+  if(S.filters.project) params.set("project", S.filters.project);
+  if(S.filters.kind) params.set("kind", S.filters.kind);
+  if(S.filters.q) params.set("q", S.filters.q);
+  params.set("limit","150");
+  const data=await api("GET","/api/entries?"+params.toString());
+  S.list=data.entries||[];
+}
+async function loadGroupPreview(){
+  if(!S.group){ S.groupPreview=null; return; }
+  const params=new URLSearchParams({group:S.group, limit:"60"});
+  try { S.groupPreview = await api("GET","/api/entries?"+params.toString()); }
+  catch(e){ S.groupPreview = {count:0, entries:[]}; }
+}
+async function refresh(){
+  const o=await api("GET","/api/overview");
+  S.overview=o; S.access=o.access;
+  if(S.view==="entries") await loadList();
+  if(S.view==="access") await loadGroupPreview();
+  render();
+}
+function openDrawer(entry){
+  S.entry=entry; renderDrawer();
+  $("#drawer").classList.add("open"); $("#drawer").setAttribute("aria-hidden","false");
+  $("#veil").classList.add("open");
+}
+function closeDrawer(){
+  S.entry=null; $("#drawer").classList.remove("open"); $("#drawer").setAttribute("aria-hidden","true");
+  $("#veil").classList.remove("open");
+}
+function renderDrawer(){
+  const e=S.entry; const d=$("#drawer"); if(!d) return;
+  if(!e){ d.innerHTML=""; return; }
+  d.innerHTML=`
+    <button class="drawer-close" id="drawer-close" aria-label="Fermer">×</button>
+    <div class="eyebrow">${esc(e.kind)} · ${esc(e.ref)}</div>
+    <h2>${esc(titleOf(e))}</h2>
+    <div class="tags">${(e.tags||[]).map(t=>`<span class="tag">${esc(t)}</span>`).join("")}${e.pinned?`<span class="tag alt">pinned</span>`:''}${e.key?`<span class="tag alt">${esc(e.key)}</span>`:''}</div>
+    <div class="full-content">${esc(e.content || "")}</div>
+    <dl class="meta-table">
+      <dt>Projet</dt><dd><span class="dot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${projectColor(e.project)};margin-right:6px"></span>${esc(e.project||"global")}</dd>
+      <dt>Portée</dt><dd>${esc(e.scope)}</dd>
+      <dt>Importance</dt><dd>${esc(e.importance)} / 5</dd>
+      <dt>Créé</dt><dd>${esc(e.created_at||"—")}</dd>
+      <dt>Mis à jour</dt><dd>${esc(e.updated_at||"—")}</dd>
+      ${e.true_since?`<dt>Vrai depuis</dt><dd>${esc(e.true_since)}</dd>`:''}
+      ${e.expires_at?`<dt>Expire</dt><dd>${esc(e.expires_at)}</dd>`:''}
+      <dt>Versions</dt><dd>${esc(e.history_count ?? 0)}</dd>
+      ${e.source?`<dt>Source</dt><dd>${esc(e.source)}</dd>`:''}
+    </dl>`;
+  $("#drawer-close").onclick=closeDrawer;
+}
+async function openEntry(id){
+  try { const data=await api("GET","/api/entries/"+encodeURIComponent(id)); if(data.found){ openDrawer(data.entry); } }
+  catch(e){ toast(e.message); }
+}
+document.addEventListener("click", async (ev)=>{
+  const t = ev.target.closest("[data-view],[data-project],[data-entry],[data-filter-project],[data-color],[data-delete-project],[data-register-project],[data-open-project],[data-select-group],[data-delete-group],[data-remove-member],[data-grant-group]");
+  if(!t) return;
+  if(t.dataset.view){ S.view=t.dataset.view; S.entry=null; closeDrawer(); try{ if(S.view==="entries") await loadList(); if(S.view==="access") await loadGroupPreview(); render(); }catch(e){ toast(e.message); } return; }
+  if(t.dataset.project !== undefined && t.dataset.view === undefined && t.closest(".constellation, .legend")){
+    S.filters.project = t.dataset.project; S.view="entries"; try{ await loadList(); render(); }catch(e){ toast(e.message); } return;
+  }
+  if(t.dataset.filterProject !== undefined){
+    S.filters.project=t.dataset.filterProject; try{ await loadList(); render(); }catch(e){ toast(e.message); } return;
+  }
+  if(t.dataset.entry !== undefined){ openEntry(t.dataset.entry); return; }
+  if(t.dataset.color){ S.newColor=t.dataset.color; document.querySelectorAll("[data-color]").forEach(b=>b.classList.toggle("active", b.dataset.color===S.newColor)); return; }
+  if(t.dataset.deleteProject){ if(!confirm("Supprimer ce projet et ses autorisations ?")) return; try{ await api("DELETE","/api/projects/"+encodeURIComponent(t.dataset.deleteProject)); await refresh(); }catch(e){ toast(e.message); } return; }
+  if(t.dataset.registerProject){ try{ await api("POST","/api/projects",{name:t.dataset.registerProject, description:""}); await refresh(); }catch(e){ toast(e.message); } return; }
+  if(t.dataset.openProject){ S.filters={project:t.dataset.openProject, kind:"", q:""}; S.view="entries"; try{ await loadList(); render(); }catch(e){ toast(e.message); } return; }
+  if(t.dataset.selectGroup){ S.group=t.dataset.selectGroup; try{ await loadGroupPreview(); render(); }catch(e){ toast(e.message); } return; }
+  if(t.dataset.deleteGroup){ if(!confirm("Supprimer ce groupe et ses membres ?")) return; try{ await api("DELETE","/api/groups/"+encodeURIComponent(t.dataset.deleteGroup)); if(S.group===t.dataset.deleteGroup) S.group=""; await refresh(); }catch(e){ toast(e.message); } return; }
+  if(t.dataset.removeMember){ ev.preventDefault(); const [gid,member]=t.dataset.removeMember.split("|"); try{ await api("DELETE","/api/groups/"+encodeURIComponent(gid)+"/members/"+encodeURIComponent(member)); await refresh(); }catch(e){ toast(e.message); } return; }
+  if(t.dataset.grantGroup){
+    const g=S.access.groups.find(x=>x.id===t.dataset.grantGroup);
+    const perm=(g?.grants?.[t.dataset.grantProject])||"none";
+    const next=PERM_CYCLE[(PERM_CYCLE.indexOf(perm)+1)%PERM_CYCLE.length];
+    try{ await api("POST","/api/grants",{group_id:t.dataset.grantGroup, project_id:t.dataset.grantProject, permission:next}); await refresh(); }catch(e){ toast(e.message); }
+    return;
+  }
+});
+document.addEventListener("submit", async (ev)=>{
+  const form=ev.target;
+  if(form.id==="project-form"){
+    ev.preventDefault();
+    const fd=new FormData(form);
+    try { await api("POST","/api/projects",{name:fd.get("name"), description:fd.get("description"), color:S.newColor}); await refresh(); }
+    catch(e){ toast(e.message); }
+    return;
+  }
+  if(form.id==="group-form"){
+    ev.preventDefault();
+    const fd=new FormData(form);
+    try { await api("POST","/api/groups",{name:fd.get("name"), description:fd.get("description")}); await refresh(); }
+    catch(e){ toast(e.message); }
+    return;
+  }
+  if(form.dataset.memberForm){
+    ev.preventDefault();
+    const fd=new FormData(form); const member=String(fd.get("member")||"").trim(); if(!member) return;
+    try { await api("POST","/api/groups/"+encodeURIComponent(form.dataset.memberForm)+"/members",{member}); await refresh(); }
+    catch(e){ toast(e.message); }
+    return;
+  }
+});
+$("#veil").addEventListener("click", closeDrawer);
+document.addEventListener("keydown", (ev)=>{ if(ev.key==="Escape") closeDrawer(); });
+(async function boot(){
+  try { await refresh(); } catch(e){ $("#view").innerHTML=`<div class="card"><div class="empty">Erreur de chargement : ${esc(e.message)}</div></div>`; }
+})();
+</script>
+</body>
+</html>

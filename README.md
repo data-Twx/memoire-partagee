@@ -36,10 +36,14 @@ Exemple de gain observé sur un texte répétitif : **5 221 octets de JSON → 2
 memoire_mcp/
 ├── mcp_server.py              # serveur MCP (FastMCP) : stdio par défaut, streamable-http optionnel
 ├── memoire.py                 # CLI humaine : add, search, context, recent, stats, forget, get, export, audit
+├── dashboard.py               # dashboard local de visualisation (lecture seule de la mémoire)
 ├── memoire/
 │   ├── store.py               # SQLite + compression adaptative + audit transactionnel + SQLCipher facultatif
 │   ├── key.py                 # lecture de la clé binaire via descripteur hérité
 │   ├── audit.py               # journal JSONL facultatif des appels MCP
+│   ├── access.py              # registre projets/groupes/membres/autorisations (base séparée)
+│   ├── dashboard.py           # serveur HTTP local et API du dashboard
+│   ├── dashboard.html         # interface minimaliste (constellation, mémoires, projets, accès)
 │   ├── witness_experimental.py          # essai témoin synthétique (prototype)
 │   ├── witness_chain_experimental.py    # essai chaîne d'événements signés (prototype)
 │   ├── outbox_experimental.py           # outbox idempotente (prototype)
@@ -157,16 +161,27 @@ Les outils MCP ne s'utilisent pas tout seuls : ajouter cette consigne dans tes `
 | Outil | Paramètres principaux | Retour |
 | --- | --- | --- |
 | `memory_context` | `query=""`, `project=""`, `limit=8`, `max_chars=4000` | Bloc **markdown compact** (≤ `max_chars`) d'entrées pertinentes (ou récentes si `query` vide), avec `ref`, portée, date, type, tags. À injecter dans le raisonnement. |
-| `memory_save` | `content`, `summary=""`, `tags=[]`, `scope="project"`, `project=""`, `source=""`, `kind="note"`, `importance=3` | `{ok, id, ref, ..., deduplicated}` ; refuse certains motifs sensibles, sans garantie exhaustive. |
-| `memory_search` | `query`, `project=""`, `limit=8`, `tags=[]`, `kind=""` | `{count, results:[... avec score et excerpt]}` |
-| `memory_recent` | `limit=20`, `project=""`, `kind=""`, `tags=[]` | `{count, results:[...]}` |
+| `memory_save` | `content`, `summary=""`, `tags=[]`, `scope="project"`, `project=""`, `source=""`, `kind="note"`, `importance=3`, `key=""`, `pinned=null`, `ttl_days=null`, `true_since=""` | `{ok, id, ref, ..., deduplicated}` ; une `key` réutilisée met à jour la même entrée (historique conservé). Refuse certains motifs sensibles, sans garantie exhaustive. |
+| `memory_update` | `entry_id`, `content=null`, `summary=null`, `tags=[]`, `kind=""`, `importance=0`, `pinned=null`, `true_since=null`, `ttl_days=null`, `project=""` | Corrige une entrée visible par id ; l'ancienne version est conservée dans l'historique (`history_count`). |
+| `memory_history` | `entry_id`, `project=""` | `{found, entry, versions}` : versions antérieures d'une entrée mise à jour. |
+| `memory_related` | `entity`, `hops=1` (1-3), `limit=20`, `project=""` | Entrées reliées par tags partagés à partir d'un tag, d'une clé ou d'un texte. |
+| `memory_stage` | `facts` (1-20 éléments), `scope="project"`, `project=""`, `source=""` | Enregistre un lot de faits en un appel ; chaque élément accepte les champs de `memory_save`. |
+| `memory_search` | `query`, `project=""`, `limit=8`, `tags=[]`, `kind=""`, `since=""`, `as_of=""`, `include_expired=false` | `{count, results:[... avec score et excerpt]}` |
+| `memory_recent` | `limit=20`, `project=""`, `kind=""`, `tags=[]`, `since=""`, `as_of=""`, `include_expired=false` | `{count, results:[...]}` ; les entrées `pinned` passent en premier. |
 | `memory_get` | `entry_id` (`M-000012` ou `12`), `project=""` | `{found, entry}` (incrémente `use_count` sauf lecture globale non administrative) |
 | `memory_forget` | `entry_id`, `project=""`, `hard=false` | Désactivé sans `--allow-destructive` ; désactivation par défaut, suppression avec `hard=true`. |
 | `memory_stats` | `project=""`, `compact=false` | Statistiques limitées aux entrées visibles ; `compact=true` exige `--allow-destructive` et affecte toute la base. |
 
-Types (`kind`) : `note`, `decision`, `convention`, `interface`, `test`, `piege`, `mission`, `archive`.
+Types (`kind`) : `note`, `decision`, `convention`, `interface`, `test`, `piege`, `mission`, `archive`,
+ainsi que `spec`, `playbook`, `precedent`, `preference`, `handoff`.
 Importance : 1 à 5. Tags normalisés en minuscules avec tirets.
 Contenu max : 20 000 caractères ; résumé max : 600 caractères.
+
+Les entrées expirées (`ttl_days`) sont masquées par défaut de `memory_search`, `memory_recent` et
+`memory_context` ; `include_expired=true` les réaffiche. `as_of` filtre les entrées créées avant
+cette date et non expirées à cette date ; `since` filtre les entrées mises à jour après la borne.
+Clés (`key`) max 120 caractères ; `pinned` et `ttl_days` sont conservés si on les omet lors d'une
+mise à jour par `key`.
 
 ### Portées et visibilité
 - `scope="project"` (défaut) : filtre les entrées selon le nom du projet.
@@ -307,3 +322,38 @@ stockage, les permissions POSIX, les heuristiques, les portées et le transport
   toucher aux mémoires réelles.
 - Documentation des limites dans [SECURITE.md](SECURITE.md) et tests de panne,
   de reprise et de concurrence.
+
+---
+
+## 10. Dashboard local
+
+```bash
+cd /home/datatwix/devellopement/promptmanager/memoire_mcp
+.venv/bin/python dashboard.py --db ~/.local/share/opencode/memoire_partagee.db
+# ouvrir http://127.0.0.1:8787
+```
+
+- **Écoute uniquement en boucle locale** (`--host 127.0.0.1` par défaut ;
+  toute autre adresse est refusée). Aucune authentification réseau : ne pas
+  exposer ce serveur sur le réseau.
+- La base des mémoires est ouverte en **lecture seule** (aucune modification
+  des entrées) ; `--encrypted-key-fd` est accepté pour une base SQLCipher.
+- Le registre **projets / groupes / membres / permissions** est stocké dans une
+  base SQLite séparée (`~/.local/share/opencode/memoire_partagee_access.db`,
+  surchargeable par `--access-db` ou `MEMOIRE_ACCESS_DB`). Le schéma de la
+  mémoire n'est pas modifié.
+- **Vue** : constellation cliquable des projets, compteurs par type, derniers
+  dépôts, aperçu de la matrice d'accès.
+- **Mémoires** : recherche plein texte, filtres projet/type, lecture du détail
+  d'une entrée dans un panneau latéral (tags, clé, versions, dates).
+- **Projets** : création d'un projet (nom = valeur `project` des mémoires),
+  description, couleur, suppression ; les projets présents dans la mémoire mais
+  non enregistrés peuvent être ajoutés en un clic.
+- **Accès** : création de groupes, ajout/retrait de membres, matrice
+  groupes × projets (cliquer pour passer de `—` à `lire`, `écrire`, `admin`),
+  aperçu des entrées visibles pour le groupe sélectionné (les entrées globales
+  restent visibles).
+- Les noms de projet et de groupe sont une **politique de visibilité locale**,
+  pas une identité authentifiée : le serveur MCP n'applique pas encore ces
+  permissions par utilisateur tant que l'authentification des acteurs n'est pas
+  intégrée.
