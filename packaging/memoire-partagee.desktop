@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Mémoire partagée — Dashboard
+Comment=Visualiser la mémoire partagée et gérer projets, groupes et accès
+Exec=/home/datatwix/devellopement/promptmanager/memoire_mcp/.venv/bin/python /home/datatwix/devellopement/promptmanager/memoire_mcp/dashboard.py --open-browser
+Path=/home/datatwix/devellopement/promptmanager/memoire_mcp
+Icon=/home/datatwix/devellopement/promptmanager/memoire_mcp/packaging/memoire-partagee.svg
+Terminal=false
+Categories=Utility;
+StartupNotify=false

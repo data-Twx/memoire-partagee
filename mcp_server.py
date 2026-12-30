@@ -516,6 +516,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pilot-bootstrap", action="store_true", help="Créer explicitement une nouvelle base pilote")
     parser.add_argument("--synthetic-trust-test", action="store_true",
                         help="Lancer uniquement le serveur MCP synthétique de test (stdio, bases temporaires, clés éphémères)")
+    parser.add_argument("--no-dashboard", action="store_true",
+                        help="Ne pas démarrer automatiquement le dashboard local avec le serveur")
+    parser.add_argument("--dashboard-port", type=int,
+                        default=os.environ.get("MEMOIRE_DASHBOARD_PORT", "8787"),
+                        help="Port du dashboard local (défaut : 8787 ou env MEMOIRE_DASHBOARD_PORT)")
     args = parser.parse_args(argv)
     if args.synthetic_trust_test:
         if (args.secure_pilot or args.pilot_bootstrap or args.trusted_checkpoint_file
@@ -572,6 +577,18 @@ def main(argv: list[str] | None = None) -> int:
         if str(exc).startswith("Journal transactionnel"):
             parser.error(str(exc))
         parser.error("Échec du profil secure-pilot : base chiffrée, clé ou SQLCipher invalide.")
+    if (not args.pilot_bootstrap and not args.no_dashboard
+            and os.environ.get("MEMOIRE_NO_DASHBOARD") != "1"):
+        try:
+            from memoire.dashboard import start_dashboard_background
+            url, state = start_dashboard_background(
+                db_path=args.db or DEFAULT_DB_PATH, encryption_key=key,
+                host="127.0.0.1", port=args.dashboard_port, open_in_browser=True)
+            if state == "foreign":
+                print(f"Dashboard non démarré : le port {args.dashboard_port} est déjà utilisé.",
+                      file=sys.stderr)
+        except Exception as exc:
+            print(f"Dashboard non démarré : {exc}", file=sys.stderr)
     if not args.pilot_bootstrap:
         server.run(transport=args.transport)
     return 0

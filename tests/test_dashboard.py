@@ -1,17 +1,26 @@
 """Tests du registre d'accès et du dashboard (base temporaire uniquement)."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from memoire.access import AccessRegistry
 from memoire.dashboard import DashboardApp, dispatch, make_server
 from memoire.store import MemoryStore
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class AccessRegistryTests(unittest.TestCase):
@@ -199,6 +208,79 @@ class DashboardAppTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as err:
             urllib.request.urlopen(bad, timeout=5)
         self.assertEqual(err.exception.code, 400)
+
+
+class DashboardAutostartTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.memo = Path(self.tmp.name) / "memo.db"
+        store = MemoryStore(str(self.memo), default_project="alpha")
+        store.save("Fait de test", project="alpha")
+
+    @staticmethod
+    def _free_port():
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    def test_open_browser_respects_environment(self):
+        from memoire import dashboard
+        with mock.patch.dict(os.environ, {"MEMOIRE_DASHBOARD_NO_BROWSER": "1", "DISPLAY": ":0"}):
+            self.assertFalse(dashboard.open_browser("http://127.0.0.1:8787/"))
+        with mock.patch.dict(os.environ, {"MEMOIRE_DASHBOARD_NO_BROWSER": "0",
+                                          "DISPLAY": "", "WAYLAND_DISPLAY": ""}):
+            self.assertFalse(dashboard.open_browser("http://127.0.0.1:8787/"))
+
+    def test_background_start_and_existing_instance(self):
+        port = self._free_port()
+        code = (
+            "import json, urllib.request\n"
+            "from memoire.dashboard import start_dashboard_background\n"
+            f"url, state = start_dashboard_background({str(self.memo)!r}, {str(Path(self.tmp.name) / 'access.db')!r}, "
+            f"None, '127.0.0.1', {port}, open_in_browser=False)\n"
+            "with urllib.request.urlopen(url + 'api/overview', timeout=3) as r:\n"
+            "    data = json.loads(r.read())\n"
+            "print(state, 'stats' in data)\n"
+            f"url2, state2 = start_dashboard_background({str(self.memo)!r}, {str(Path(self.tmp.name) / 'access.db')!r}, "
+            f"None, '127.0.0.1', {port}, open_in_browser=False)\n"
+            "print(state2)\n"
+        )
+        result = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT),
+                                env=dict(os.environ, MEMOIRE_DASHBOARD_NO_BROWSER="1"),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines(), ["started True", "existing"])
+
+    def test_mcp_main_starts_dashboard_by_default(self):
+        import mcp_server
+        with mock.patch.dict(os.environ, {"MEMOIRE_NO_DASHBOARD": "0"}), \
+             mock.patch("memoire.dashboard.start_dashboard_background",
+                        return_value=("http://127.0.0.1:8787/", "started")) as start, \
+             mock.patch.object(mcp_server.FastMCP, "run") as run:
+            self.assertEqual(mcp_server.main(["--db", str(self.memo), "--project", "p"]), 0)
+            start.assert_called_once()
+            kwargs = start.call_args.kwargs
+            self.assertEqual(kwargs.get("db_path"), str(self.memo))
+            self.assertEqual(kwargs.get("host"), "127.0.0.1")
+            self.assertEqual(kwargs.get("port"), 8787)
+            self.assertTrue(kwargs.get("open_in_browser"))
+            run.assert_called_once_with(transport="stdio")
+        with mock.patch("memoire.dashboard.start_dashboard_background") as start, \
+             mock.patch.object(mcp_server.FastMCP, "run") as run:
+            self.assertEqual(mcp_server.main(["--db", str(self.memo), "--project", "p",
+                                              "--no-dashboard"]), 0)
+            start.assert_not_called()
+            run.assert_called_once_with(transport="stdio")
+        with mock.patch("memoire.dashboard.start_dashboard_background",
+                        side_effect=RuntimeError("boom")) as start, \
+             mock.patch.object(mcp_server.FastMCP, "run") as run, \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(mcp_server.main(["--db", str(self.memo), "--project", "p",
+                                              "--dashboard-port", "9999"]), 0)
+            start.assert_called_once()
+            self.assertIn("Dashboard non démarré", err.getvalue())
+            run.assert_called_once_with(transport="stdio")
 
 
 if __name__ == "__main__":

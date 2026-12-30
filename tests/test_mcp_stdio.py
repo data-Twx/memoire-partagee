@@ -147,7 +147,7 @@ class MCPStdioTests(unittest.TestCase):
                 params = StdioServerParameters(
                     command=sys.executable,
                     args=["mcp_server.py", "--db", db, "--project", "/projets/stdio",
-                          "--audit-log", str(audit)],
+                          "--audit-log", str(audit), "--no-dashboard"],
                     env=os.environ.copy(),
                     cwd=str(ROOT),
                 )

@@ -8,8 +8,15 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import re
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
 import unicodedata
+import urllib.request
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -304,12 +311,16 @@ class _Handler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
 
-def make_server(app: DashboardApp, host: str = "127.0.0.1", port: int = 8787) -> ThreadingHTTPServer:
+def _validate_host(host: str) -> None:
     try:
         if not ipaddress.ip_address(host).is_loopback:
             raise ValueError("Le dashboard n'écoute qu'en boucle locale (127.0.0.1).")
     except ValueError:
         raise ValueError("Hôte invalide : adresse IP de boucle locale requise.") from None
+
+
+def make_server(app: DashboardApp, host: str = "127.0.0.1", port: int = 8787) -> ThreadingHTTPServer:
+    _validate_host(host)
 
     class Handler(_Handler):
         pass
@@ -318,10 +329,81 @@ def make_server(app: DashboardApp, host: str = "127.0.0.1", port: int = 8787) ->
     return ThreadingHTTPServer((host, port), Handler)
 
 
-def serve(app: DashboardApp, host: str = "127.0.0.1", port: int = 8787) -> None:
+def port_in_use(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def is_dashboard_alive(host: str, port: int) -> bool:
+    """Vérifie qu'une instance de notre dashboard répond sur ce port."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{int(port)}/api/overview", timeout=0.6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return isinstance(data, dict) and "stats" in data and "access" in data
+    except Exception:
+        return False
+
+
+def open_browser(url: str) -> bool:
+    """Ouvre le navigateur par défaut si une session graphique locale est disponible."""
+    if os.environ.get("MEMOIRE_DASHBOARD_NO_BROWSER") == "1":
+        return False
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False
+    try:
+        opener = shutil.which("xdg-open")
+        if opener:
+            subprocess.Popen([opener, url], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            webbrowser.open(url)
+        return True
+    except Exception:
+        return False
+
+
+def start_dashboard_background(db_path=None, access_db_path=None, encryption_key=None,
+                               host: str = "127.0.0.1", port: int = 8787,
+                               open_in_browser: bool = True) -> tuple[str, str]:
+    """Démarre le dashboard dans un thread daemon, ou réutilise l'instance locale existante.
+
+    Retourne (url, état) avec état ∈ {"started", "existing", "foreign"}.
+    Un port occupé par un autre service n'est pas écrasé ; l'appelant décide.
+    """
+    _validate_host(host)
+    port = int(port)
+    url = f"http://{host}:{port}/"
+    if port_in_use(host, port):
+        if is_dashboard_alive(host, port):
+            if open_in_browser:
+                open_browser(url)
+            return url, "existing"
+        return url, "foreign"
+    app = DashboardApp(db_path=db_path if db_path is not None else DEFAULT_DB_PATH,
+                       access_db_path=access_db_path, encryption_key=encryption_key)
+    server = make_server(app, host=host, port=port)
+    thread = threading.Thread(target=server.serve_forever, name="memoire-dashboard", daemon=True)
+    thread.start()
+    for _ in range(40):
+        if port_in_use(host, port):
+            break
+        time.sleep(0.05)
+    if open_in_browser:
+        open_browser(url)
+    return url, "started"
+
+
+def serve(app: DashboardApp, host: str = "127.0.0.1", port: int = 8787,
+          open_in_browser: bool = False) -> None:
     server = make_server(app, host, port)
     bound_host, bound_port = server.server_address[:2]
-    print(f"Dashboard : http://{bound_host}:{bound_port}  (lecture seule de la mémoire)")
+    url = f"http://{bound_host}:{bound_port}/"
+    print(f"Dashboard : {url}  (lecture seule de la mémoire)")
+    if open_in_browser:
+        open_browser(url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

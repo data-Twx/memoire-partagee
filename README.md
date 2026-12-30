@@ -357,3 +357,20 @@ cd /home/datatwix/devellopement/promptmanager/memoire_mcp
   pas une identité authentifiée : le serveur MCP n'applique pas encore ces
   permissions par utilisateur tant que l'authentification des acteurs n'est pas
   intégrée.
+
+### Démarrage automatique avec le MCP
+
+- Au démarrage de `mcp_server.py` (hors mode test synthétique), le dashboard
+  est lancé dans un thread de fond sur `127.0.0.1:8787` et le navigateur par
+  défaut est ouvert (`xdg-open`) si une session graphique est disponible.
+- Si un dashboard répond déjà sur le port, il est réutilisé et le navigateur
+  est simplement rouvert. Si le port est occupé par un autre service, rien
+  n'est écrasé ; un avertissement est écrit sur stderr.
+- Options : `--no-dashboard` (ou `MEMOIRE_NO_DASHBOARD=1`) pour désactiver,
+  `--dashboard-port` (ou `MEMOIRE_DASHBOARD_PORT`) pour changer de port.
+- `dashboard.py --open-browser` ouvre le navigateur sur une instance existante
+  ou démarre le dashboard si nécessaire.
+- Un lanceur est fourni dans `packaging/memoire-partagee.desktop` (installé
+  dans `~/.local/share/applications/`) et `packaging/memoire-partagee.svg` :
+  il apparaît dans **Accessoires** du menu Linux Mint et lance
+  `dashboard.py --open-browser`.

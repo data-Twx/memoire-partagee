@@ -9,12 +9,11 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
-import os
 import sys
 from pathlib import Path
 
 from memoire import __version__
-from memoire.dashboard import DashboardApp, serve
+from memoire.dashboard import DashboardApp, is_dashboard_alive, open_browser, port_in_use, serve
 from memoire.key import read_encryption_key
 from memoire.store import DEFAULT_DB_PATH
 
@@ -29,6 +28,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8787, help="Port d'écoute (défaut : 8787)")
     parser.add_argument("--encrypted-key-fd", type=int, default=None,
                         help="Descripteur hérité contenant 32 octets de clé SQLCipher brute")
+    parser.add_argument("--open-browser", action="store_true",
+                        help="Ouvre le navigateur (ou l'instance du dashboard déjà lancée sur ce port)")
     args = parser.parse_args(argv)
     try:
         loopback = ipaddress.ip_address(args.host).is_loopback
@@ -39,13 +40,22 @@ def main(argv: list[str] | None = None) -> int:
     db = Path(args.db).expanduser()
     if not db.is_file():
         parser.error("Base mémoire introuvable : vérifiez --db.")
+    url = f"http://{args.host}:{args.port}/"
+    if port_in_use(args.host, args.port):
+        if is_dashboard_alive(args.host, args.port):
+            print(f"Dashboard déjà actif : {url}")
+            if args.open_browser:
+                open_browser(url)
+            return 0
+        print(f"Erreur : le port {args.port} est déjà utilisé par un autre service.", file=sys.stderr)
+        return 2
     try:
         key = read_encryption_key(args.encrypted_key_fd) if args.encrypted_key_fd is not None else None
         app = DashboardApp(db_path=db, access_db_path=args.access_db, encryption_key=key)
     except Exception as exc:
         print(f"Erreur : {exc}", file=sys.stderr)
         return 2
-    serve(app, host=args.host, port=args.port)
+    serve(app, host=args.host, port=args.port, open_in_browser=args.open_browser)
     return 0
 
 

@@ -124,7 +124,7 @@ class MCPServerTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 main(["--transport", "streamable-http", "--allow-unauthenticated-http", "--host", "0.0.0.0"])
             build.assert_not_called()
-            main(["--transport", "streamable-http", "--allow-unauthenticated-http"])
+            main(["--transport", "streamable-http", "--allow-unauthenticated-http", "--no-dashboard"])
             build.return_value.run.assert_called_once_with(transport="streamable-http")
 
 
