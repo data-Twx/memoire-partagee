@@ -9,7 +9,17 @@ Version **0.0.2**
 > incomplets. Voir [SECURITE.md](SECURITE.md) pour les limites, la sauvegarde
 > cohérente en mode WAL et les vérifications préalables.
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![JavaScript](https://img.shields.io/badge/JavaScript-ES2020-F7DF1E?logo=javascript&logoColor=black)
+![HTML5](https://img.shields.io/badge/HTML5-E34F26?logo=html5&logoColor=white)
+![CSS3](https://img.shields.io/badge/CSS3-1572B6?logo=css3&logoColor=white)
+![Bash](https://img.shields.io/badge/Bash-4EAA25?logo=gnubash&logoColor=white)
+![SQL](https://img.shields.io/badge/SQL-SQLite-003B57?logo=sqlite&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE-MIT)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+Sous **double licence** : Apache-2.0 **ou** MIT, au choix de l'utilisateur
+(voir [LICENSE](LICENSE) et [LICENSE-MIT](LICENSE-MIT)).
 
 Une **vraie mémoire long terme partagée** entre sessions et agents OpenCode (et tout client MCP) : un **serveur MCP** (`stdio` ou Streamable HTTP) + une **base SQLite locale** dont chaque entrée est **compressée au maximum**.
 
@@ -56,6 +66,9 @@ memoire_mcp/
 ├── requirements.txt
 ├── requirements-sqlcipher.txt # pilote SQLCipher facultatif
 ├── SECURITE.md                # limites, sauvegarde WAL, chiffrement, profil pilote
+├── LICENSE                    # Apache-2.0
+├── LICENSE-MIT                # MIT (double licence au choix)
+├── docs/dashboard.png         # capture du dashboard local
 ├── tests/                     # stockage, MCP, chiffrement, audit, pannes et reprise
 └── README.md
 ```
@@ -332,6 +345,8 @@ cd /home/datatwix/devellopement/promptmanager/memoire_mcp
 .venv/bin/python dashboard.py --db ~/.local/share/opencode/memoire_partagee.db
 # ouvrir http://127.0.0.1:8787
 ```
+
+![Dashboard de Mémoire partagée — constellation, types et derniers dépôts](docs/dashboard.png)
 
 - **Écoute uniquement en boucle locale** (`--host 127.0.0.1` par défaut ;
   toute autre adresse est refusée). Aucune authentification réseau : ne pas
