@@ -24,6 +24,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
 from memoire import __version__
+from memoire.access import read_mcp_projects
 from memoire.audit import AuditError, AuditLog
 from memoire.key import read_encryption_key
 from memoire.store import DEFAULT_DB_PATH, MemoryStore
@@ -87,7 +88,8 @@ def build_server(db_path: str | os.PathLike | None = None, default_project: str 
                   audit_log: str | os.PathLike | None = None,
                   encryption_key: bytes | None = None, secure_pilot: bool = False,
                   trusted_checkpoint_file: str | os.PathLike | None = None,
-                  pilot_bootstrap: bool = False) -> FastMCP:
+                  pilot_bootstrap: bool = False,
+                  access_db_path: str | os.PathLike | None = None) -> FastMCP:
     if secure_pilot:
         raise ValueError(PILOT_UNAVAILABLE)
     elif trusted_checkpoint_file is not None or pilot_bootstrap:
@@ -288,9 +290,14 @@ def build_server(db_path: str | os.PathLike | None = None, default_project: str 
         audit = AuditLog(audit_log)
 
     def checked_project(project: str) -> str:
-        if project.strip() and project.strip() != locked_project:
-            raise ValueError("Projet hors du périmètre du serveur.")
-        return locked_project
+        requested = project.strip()
+        if not requested or requested == locked_project:
+            return locked_project
+        # Projets activés depuis le tableau de bord (registre), relus à chaque appel.
+        # Hors secure-pilot uniquement ; en cas d'erreur de lecture, aucun projet n'est ajouté.
+        if not secure_pilot and requested in read_mcp_projects(access_db_path):
+            return requested
+        raise ValueError("Projet hors du périmètre du serveur.")
 
     @mcp.tool()
     def memory_context(query: str = "", project: str = "", limit: int = 8, max_chars: int = 4000) -> str:
@@ -508,6 +515,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-destructive", action="store_true", help="Autoriser oubli, suppression définitive et compactage")
     parser.add_argument("--allow-unauthenticated-http", action="store_true", help="Autoriser explicitement HTTP sans authentification")
     parser.add_argument("--audit-log", help="Journal JSONL local facultatif, fichier privé")
+    parser.add_argument("--access-db", default=None,
+                        help="Registre projets/accès (défaut : ~/.local/share/opencode/memoire_partagee_access.db)")
     parser.add_argument("--encrypted-key-fd", type=int, default=None,
                         help="Descripteur hérité contenant 32 octets de clé SQLCipher brute")
     parser.add_argument("--secure-pilot", action="store_true",
@@ -521,6 +530,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dashboard-port", type=int,
                         default=os.environ.get("MEMOIRE_DASHBOARD_PORT", "8787"),
                         help="Port du dashboard local (défaut : 8787 ou env MEMOIRE_DASHBOARD_PORT)")
+    parser.add_argument("--dashboard-open-browser", action="store_true",
+                        help="Ouvrir aussi le navigateur au démarrage du dashboard (désactivé par défaut)")
     args = parser.parse_args(argv)
     if args.synthetic_trust_test:
         if (args.secure_pilot or args.pilot_bootstrap or args.trusted_checkpoint_file
@@ -564,6 +575,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
     try:
         server = build_server(args.db or DEFAULT_DB_PATH, default_project=default_project, host=args.host, port=args.port,
+                              access_db_path=args.access_db,
                               allow_global=args.allow_global, allow_destructive=args.allow_destructive,
                               admin_global_write=args.admin_global_write, audit_log=args.audit_log,
                               encryption_key=key, secure_pilot=args.secure_pilot,
@@ -583,7 +595,8 @@ def main(argv: list[str] | None = None) -> int:
             from memoire.dashboard import start_dashboard_background
             url, state = start_dashboard_background(
                 db_path=args.db or DEFAULT_DB_PATH, encryption_key=key,
-                host="127.0.0.1", port=args.dashboard_port, open_in_browser=True)
+                host="127.0.0.1", port=args.dashboard_port,
+                open_in_browser=args.dashboard_open_browser)
             if state == "foreign":
                 print(f"Dashboard non démarré : le port {args.dashboard_port} est déjà utilisé.",
                       file=sys.stderr)

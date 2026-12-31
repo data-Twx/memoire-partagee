@@ -264,7 +264,15 @@ class DashboardAutostartTests(unittest.TestCase):
             self.assertEqual(kwargs.get("db_path"), str(self.memo))
             self.assertEqual(kwargs.get("host"), "127.0.0.1")
             self.assertEqual(kwargs.get("port"), 8787)
-            self.assertTrue(kwargs.get("open_in_browser"))
+            self.assertFalse(kwargs.get("open_in_browser"))
+            run.assert_called_once_with(transport="stdio")
+        with mock.patch.dict(os.environ, {"MEMOIRE_NO_DASHBOARD": "0"}), \
+             mock.patch("memoire.dashboard.start_dashboard_background",
+                        return_value=("http://127.0.0.1:8787/", "started")) as start, \
+             mock.patch.object(mcp_server.FastMCP, "run") as run:
+            self.assertEqual(mcp_server.main(["--db", str(self.memo), "--project", "p",
+                                              "--dashboard-open-browser"]), 0)
+            self.assertTrue(start.call_args.kwargs.get("open_in_browser"))
             run.assert_called_once_with(transport="stdio")
         with mock.patch("memoire.dashboard.start_dashboard_background") as start, \
              mock.patch.object(mcp_server.FastMCP, "run") as run:

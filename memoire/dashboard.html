@@ -190,6 +190,7 @@ footer.note{max-width:1260px;margin:0 auto;padding:0 max(3vw,16px) 36px;color:va
     <button data-view="entries">Mémoires</button>
     <button data-view="projects">Projets</button>
     <button data-view="access">Accès</button>
+    <button data-view="help">Aide</button>
   </nav>
 </header>
 <main id="view"><div class="empty">Chargement…</div></main>
@@ -379,6 +380,19 @@ function renderProjects(){
       <button class="btn primary" type="submit">Créer le projet</button>
     </form>
   </section>
+  <section class="card">
+    <div class="subhead"><h2>Accès MCP</h2><span class="muted" style="font-size:11px">projets que le serveur MCP peut lire et écrire, en plus de son projet verrouillé</span></div>
+    <form id="mcp-add-form" class="form-grid" style="margin-bottom:12px">
+      <div class="field" style="flex:2"><label>Projet à activer (nom exact, même sans mémoire)</label><input name="project" placeholder="ex. /home/datatwix/devellopement/memoire_mcp" required maxlength="512"></div>
+      <button class="btn primary" type="submit">Activer pour MCP</button>
+    </form>
+    ${mem.length ? `<ul style="list-style:none;padding:0;margin:0">${mem.map(p=>{const on=(S.access.mcp_projects||[]).includes(p.project);return `
+      <li style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0">
+        <span>${esc(p.project)} · ${p.count}</span>
+        <button class="btn small ${on?'danger':'primary'}" data-mcp-toggle="${esc(p.project)}" data-enabled="${on?'0':'1'}">${on?'Désactiver MCP':'Activer pour MCP'}</button>
+      </li>`;}).join("")}</ul>` : `<p class="muted">Aucun projet de mémoire.</p>`}
+    ${(S.access.mcp_projects||[]).filter(n=>!mem.some(p=>p.project===n)).length ? `<p class="muted" style="font-size:12px">Activés sans mémoire : ${(S.access.mcp_projects||[]).filter(n=>!mem.some(p=>p.project===n)).map(esc).join(", ")}</p>` : ""}
+  </section>
   <section>
     <div class="subhead"><h2>Projets enregistrés</h2><span class="muted" style="font-size:11px">${reg.length} projet(s)</span></div>
     ${reg.length ? `<div class="project-grid">${reg.map(p=>`
@@ -401,6 +415,84 @@ function renderProjects(){
 }
 
 /* ---------------- access */
+const FAQ = [
+  ["À quoi sert ce dashboard ?", "C'est une vue locale de la base des mémoires : on y voit les faits enregistrés, les projets, et qui peut voir quoi. Il ne modifie pas les mémoires."],
+  ["Puis-je le modifier depuis l'interface ?", "Les mémoires sont en lecture seule. Tu peux en revanche créer des projets et des groupes, et ajuster les accès (lire, écrire, admin) dans l'onglet Accès."],
+  ["Comment le lancer ?", "Il démarre avec le serveur MCP sur http://127.0.0.1:8787, sans ouvrir de fenêtre. Pour l'ouvrir, utilise le lanceur « Mémoire partagée — Dashboard » dans le menu Accessoires, ou exécute « dashboard.py --open-browser »."],
+  ["Puis-je y accéder depuis une autre machine ?", "Non, et c'est volontaire : il n'écoute que sur 127.0.0.1 et n'a pas d'authentification réseau. Ne l'expose pas sur le réseau."],
+  ["Les projets et groupes protègent-ils les données ?", "Ce sont des règles de visibilité locale, pas une authentification. Elles ne remplacent pas un contrôle d'accès réel."],
+  ["Le port 8787 est pris, que faire ?", "Si un dashboard tourne déjà, il est réutilisé. Si un autre service occupe le port, change-le avec MEMOIRE_DASHBOARD_PORT ou --dashboard-port."],
+  ["Comment désactiver le démarrage automatique ?", "Lance le serveur MCP avec --no-dashboard, ou définis MEMOIRE_NO_DASHBOARD=1."],
+  ["Comment revoir ce tour guidé ?", "Clique sur « Revoir le tour » ci-dessous."]
+];
+function renderHelp(){
+  return `<section class="card">
+    <h2 style="margin-top:0">Aide</h2>
+    <p class="note">Questions fréquentes sur le dashboard local.</p>
+    <button class="btn small ghost" data-start-tour>Revoir le tour</button>
+  </section>
+  <section class="card">
+    ${FAQ.map(([q,a])=>`<details style="padding:8px 0;border-bottom:1px solid var(--line,#e5e0d4)"><summary style="cursor:pointer;font-weight:600">${esc(q)}</summary><p style="margin:8px 0 0">${esc(a)}</p></details>`).join("")}
+  </section>`;
+}
+const TOUR = [
+  {view:"overview", sel:"#tabs [data-view=overview]", title:"Vue d'ensemble", text:"Les chiffres clés et les projets les plus actifs."},
+  {view:"entries", sel:"#tabs [data-view=entries]", title:"Mémoires", text:"Cherche un fait, filtre par type ou projet, et ouvre le détail."},
+  {view:"projects", sel:"#tabs [data-view=projects]", title:"Projets", text:"Crée un projet, et enregistre ceux qui existent déjà dans la base."},
+  {view:"access", sel:"#tabs [data-view=access]", title:"Accès", text:"Groupes et permissions : clique sur une case pour changer le niveau."},
+  {view:"help", sel:"#tabs [data-view=help]", title:"Aide", text:"Les réponses aux questions fréquentes, et le bouton pour revoir ce tour."}
+];
+const TOUR_KEY = "mp-tour-v1";
+let tourIdx = 0, tourEl = null;
+function startTour(){
+  tourIdx = 0;
+  if(!tourEl){
+    tourEl = document.createElement("div");
+    tourEl.className = "card";
+    tourEl.setAttribute("role","dialog");
+    tourEl.setAttribute("aria-label","Tour de l'interface");
+    tourEl.style.cssText = "position:fixed;z-index:60;max-width:300px;box-shadow:0 8px 30px rgba(0,0,0,.18)";
+    document.body.appendChild(tourEl);
+  }
+  showTourStep();
+}
+function endTour(){
+  localStorage.setItem(TOUR_KEY, "done");
+  if(tourEl){ tourEl.remove(); tourEl = null; }
+}
+async function showTourStep(){
+  const step = TOUR[tourIdx];
+  if(S.view !== step.view){
+    S.view = step.view; S.entry = null; closeDrawer();
+    try{ if(S.view==="entries") await loadList(); if(S.view==="access") await loadGroupPreview(); render(); }
+    catch(e){ toast(e.message); }
+  }
+  if(!tourEl) return;
+  const target = document.querySelector(step.sel);
+  const last = tourIdx === TOUR.length - 1;
+  tourEl.innerHTML = `<strong>${esc(step.title)}</strong>
+    <p style="margin:6px 0 12px">${esc(step.text)}</p>
+    <div style="display:flex;gap:8px;justify-content:space-between;align-items:center">
+      <button class="btn small ghost" data-tour="skip">Passer</button>
+      <span class="note">${tourIdx+1} / ${TOUR.length}</span>
+      <button class="btn small primary" data-tour="${last?"done":"next"}">${last?"Terminer":"Suivant"}</button>
+    </div>`;
+  if(target){
+    const r = target.getBoundingClientRect();
+    tourEl.style.top = (r.bottom + 10) + "px";
+    tourEl.style.left = Math.max(12, Math.min(r.left, window.innerWidth - 320)) + "px";
+  } else {
+    tourEl.style.top = "80px"; tourEl.style.left = "12px";
+  }
+}
+document.addEventListener("click", (ev)=>{
+  const start = ev.target.closest("[data-start-tour]");
+  if(start){ startTour(); return; }
+  const t = ev.target.closest("[data-tour]");
+  if(!t || !tourEl) return;
+  if(t.dataset.tour === "next"){ tourIdx++; showTourStep(); }
+  else endTour();
+});
 function renderAccess(){
   const groups=S.access.groups||[], projects=S.access.projects||[];
   if(!S.group && groups.length) S.group=groups[0].id;
@@ -455,6 +547,7 @@ function render(){
   else if(S.view==="entries"){ v.innerHTML=renderEntriesShell(); renderEntryList(); bindSearch(); }
   else if(S.view==="projects") v.innerHTML=renderProjects();
   else if(S.view==="access") v.innerHTML=renderAccess();
+  else if(S.view==="help") v.innerHTML=renderHelp();
   if(S.entry) renderDrawer();
 }
 function bindSearch(){
@@ -533,6 +626,7 @@ document.addEventListener("click", async (ev)=>{
   if(t.dataset.entry !== undefined){ openEntry(t.dataset.entry); return; }
   if(t.dataset.color){ S.newColor=t.dataset.color; document.querySelectorAll("[data-color]").forEach(b=>b.classList.toggle("active", b.dataset.color===S.newColor)); return; }
   if(t.dataset.deleteProject){ if(!confirm("Supprimer ce projet et ses autorisations ?")) return; try{ await api("DELETE","/api/projects/"+encodeURIComponent(t.dataset.deleteProject)); await refresh(); }catch(e){ toast(e.message); } return; }
+  if(t.dataset.mcpToggle){ try{ await api("POST","/api/mcp-projects",{project:t.dataset.mcpToggle, enabled:t.dataset.enabled==="1"}); await refresh(); toast(t.dataset.enabled==="1" ? "Projet activé pour MCP." : "Projet désactivé pour MCP."); }catch(e){ toast(e.message); } return; }
   if(t.dataset.registerProject){ try{ await api("POST","/api/projects",{name:t.dataset.registerProject, description:""}); await refresh(); }catch(e){ toast(e.message); } return; }
   if(t.dataset.openProject){ S.filters={project:t.dataset.openProject, kind:"", q:""}; S.view="entries"; try{ await loadList(); render(); }catch(e){ toast(e.message); } return; }
   if(t.dataset.selectGroup){ S.group=t.dataset.selectGroup; try{ await loadGroupPreview(); render(); }catch(e){ toast(e.message); } return; }
@@ -548,6 +642,14 @@ document.addEventListener("click", async (ev)=>{
 });
 document.addEventListener("submit", async (ev)=>{
   const form=ev.target;
+  if(form.id==="mcp-add-form"){
+    ev.preventDefault();
+    const project = String(new FormData(form).get("project")||"").trim();
+    if(!project) return;
+    try { await api("POST","/api/mcp-projects",{project, enabled:true}); form.reset(); await refresh(); toast("Projet activé pour MCP."); }
+    catch(e){ toast(e.message); }
+    return;
+  }
   if(form.id==="project-form"){
     ev.preventDefault();
     const fd=new FormData(form);
@@ -574,6 +676,7 @@ $("#veil").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (ev)=>{ if(ev.key==="Escape") closeDrawer(); });
 (async function boot(){
   try { await refresh(); } catch(e){ $("#view").innerHTML=`<div class="card"><div class="empty">Erreur de chargement : ${esc(e.message)}</div></div>`; }
+  if(!localStorage.getItem(TOUR_KEY)) startTour();
 })();
 </script>
 </body>

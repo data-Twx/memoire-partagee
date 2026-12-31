@@ -376,13 +376,18 @@ cd /home/datatwix/devellopement/promptmanager/memoire_mcp
 ### Démarrage automatique avec le MCP
 
 - Au démarrage de `mcp_server.py` (hors mode test synthétique), le dashboard
-  est lancé dans un thread de fond sur `127.0.0.1:8787` et le navigateur par
-  défaut est ouvert (`xdg-open`) si une session graphique est disponible.
-- Si un dashboard répond déjà sur le port, il est réutilisé et le navigateur
-  est simplement rouvert. Si le port est occupé par un autre service, rien
-  n'est écrasé ; un avertissement est écrit sur stderr.
+  est lancé **silencieusement** dans un thread de fond sur `127.0.0.1:8787`.
+  Le navigateur n'est **pas** ouvert automatiquement (évite une fenêtre à
+  chaque reconnexion du MCP) ; `--dashboard-open-browser` permet de l'ouvrir
+  au démarrage si souhaité.
+- Si un dashboard répond déjà sur le port, il est réutilisé sans rien rouvrir.
+  Si le port est occupé par un autre service, rien n'est écrasé ; un
+  avertissement est écrit sur stderr.
 - Options : `--no-dashboard` (ou `MEMOIRE_NO_DASHBOARD=1`) pour désactiver,
   `--dashboard-port` (ou `MEMOIRE_DASHBOARD_PORT`) pour changer de port.
+- Le dashboard affiche un **tour guidé** à la première ouverture ; il se revoit
+  depuis l'onglet **Aide**, qui contient aussi une FAQ (lecture seule, accès
+  local, port, désactivation du démarrage automatique).
 - `dashboard.py --open-browser` ouvre le navigateur sur une instance existante
   ou démarre le dashboard si nécessaire.
 - Un lanceur est fourni dans `packaging/memoire-partagee.desktop` (installé

@@ -21,6 +21,23 @@ DEFAULT_ACCESS_DB = Path(
     or (Path.home() / ".local" / "share" / "opencode" / "memoire_partagee_access.db")
 )
 PERMISSIONS = ("none", "read", "write", "admin")
+
+
+def read_mcp_projects(db_path: str | Path | None = None) -> frozenset[str]:
+    """Lecture seule des projets activés pour MCP. Ne crée jamais de fichier ; échec = aucun projet."""
+    path = Path(db_path).expanduser() if db_path else DEFAULT_ACCESS_DB
+    try:
+        if not path.is_file():
+            return frozenset()
+        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    except (OSError, sqlite3.Error):
+        return frozenset()
+    try:
+        return frozenset(row[0] for row in con.execute("SELECT name FROM mcp_projects"))
+    except sqlite3.Error:
+        return frozenset()
+    finally:
+        con.close()
 RANK = {"none": 0, "read": 1, "write": 2, "admin": 3}
 PALETTE = ("#3f6652", "#c06b4a", "#d6ae57", "#6f7fa0", "#8b6aa8", "#4f8b8c", "#a45a6c")
 
@@ -113,6 +130,10 @@ class AccessRegistry:
                     permission TEXT NOT NULL CHECK(permission IN ('read','write','admin')),
                     PRIMARY KEY (group_id, project_id)
                 );
+                CREATE TABLE IF NOT EXISTS mcp_projects (
+                    name TEXT PRIMARY KEY,
+                    enabled_at TEXT NOT NULL
+                );
             """)
         try:
             os.chmod(self.db_path, 0o600)
@@ -141,11 +162,32 @@ class AccessRegistry:
                 for g in grants if g["group_id"] == group["id"]
             }
             group["member_count"] = len(group["members"])
-        return {"projects": projects, "groups": groups, "grants": grants}
+        return {"projects": projects, "groups": groups, "grants": grants,
+                "mcp_projects": self.mcp_projects()}
 
     # ------------------------------------------------------------------ projects
     def _project_row(self, con: sqlite3.Connection, project_id: str) -> sqlite3.Row | None:
         return con.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+
+    def mcp_projects(self) -> list[str]:
+        """Projets (noms exacts des mémoires) que le serveur MCP peut utiliser en plus de son projet verrouillé."""
+        with self._tx() as con:
+            return [row[0] for row in con.execute("SELECT name FROM mcp_projects ORDER BY name")]
+
+    def set_mcp_project(self, name: Any, enabled: Any) -> dict[str, Any]:
+        """Active ou désactive un projet pour le serveur MCP. Effet immédiat, sans redémarrage."""
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 512:
+            raise ValueError("Nom de projet MCP invalide.")
+        if type(enabled) is not bool:
+            raise ValueError("Indicateur invalide.")
+        name = name.strip()
+        with self._tx() as con:
+            if enabled:
+                con.execute("INSERT OR REPLACE INTO mcp_projects(name, enabled_at) VALUES (?,?)",
+                            (name, now_utc()))
+            else:
+                con.execute("DELETE FROM mcp_projects WHERE name = ?", (name,))
+        return {"mcp_projects": self.mcp_projects()}
 
     def create_project(self, name: Any, description: Any = "", color: Any = "") -> dict[str, Any]:
         name = _validate_name(name, "projet")

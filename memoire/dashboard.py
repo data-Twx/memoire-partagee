@@ -208,6 +208,8 @@ def dispatch(app: DashboardApp, method: str, path: str, query: dict, body: dict 
             if detail is None:
                 return 404, {"error": "Entrée introuvable."}
             return 200, {"found": True, "entry": detail}
+        if method == "POST" and path == "/api/mcp-projects":
+            return 200, app.access.set_mcp_project(body.get("project"), body.get("enabled"))
         if method == "POST" and path == "/api/projects":
             return 200, app.access.create_project(body.get("name"), body.get("description", ""),
                                                   body.get("color", ""))
