@@ -45,10 +45,36 @@ class DashboardApp:
 
     def __init__(self, db_path: str | Path | None = None,
                  access_db_path: str | Path | None = None, encryption_key: bytes | None = None):
-        self.store = MemoryStore(db_path if db_path is not None else DEFAULT_DB_PATH,
-                                 read_only=True, encryption_key=encryption_key)
+        self._db_path = db_path if db_path is not None else DEFAULT_DB_PATH
+        self._encryption_key = encryption_key
+        self.store = MemoryStore(self._db_path, read_only=True, encryption_key=encryption_key)
         self.access = AccessRegistry(access_db_path)
         self._lock = __import__("threading").Lock()
+
+    # ------------------------------------------------------------------ nettoyage à la demande
+    def cleanup(self, forgotten_days: Any, expire: Any = True, apply: Any = False,
+                hard: Any = False, confirm_hard: Any = False) -> dict:
+        """Simulation par défaut. apply : désactive les expirées après sauvegarde.
+        hard : supprime définitivement les oubliées, seulement avec apply, confirm_hard et sauvegarde."""
+        for flag, label in ((expire, "expire"), (apply, "apply"), (hard, "hard"), (confirm_hard, "confirm_hard")):
+            if type(flag) is not bool:
+                raise ValueError(f"Indicateur invalide : {label}.")
+        if hard and not (apply and confirm_hard):
+            raise ValueError("Suppression définitive refusée : confirmation explicite requise.")
+        from memoire.cleanup import DEFAULT_BACKUP_DIR, run_cleanup
+        writable = MemoryStore(self._db_path, encryption_key=self._encryption_key)
+        with self._lock:
+            return run_cleanup(writable, forgotten_days=forgotten_days, expire=expire, apply=apply,
+                               hard=hard, backup_dir=DEFAULT_BACKUP_DIR)
+
+    def audit(self, limit: Any = 100) -> list[dict]:
+        """Journal local : actions, résultats et identifiants uniquement (jamais le contenu des mémoires)."""
+        if type(limit) is str and limit.isdecimal():
+            limit = int(limit)
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("Limite de journal invalide (1 à 500).")
+        with self._lock:
+            return self.store.audit_recent(limit=limit)
 
     # ------------------------------------------------------------------ lecture mémoire
     def _active_records(self) -> list[dict]:
@@ -208,8 +234,15 @@ def dispatch(app: DashboardApp, method: str, path: str, query: dict, body: dict 
             if detail is None:
                 return 404, {"error": "Entrée introuvable."}
             return 200, {"found": True, "entry": detail}
+        if method == "GET" and path == "/api/audit":
+            return 200, app.audit(query.get("limit", ["100"])[0])
+        if method == "POST" and path == "/api/cleanup":
+            return 200, app.cleanup(body.get("forgotten_days"), body.get("expire", True),
+                                    body.get("apply", False), body.get("hard", False),
+                                    body.get("confirm_hard", False))
         if method == "POST" and path == "/api/mcp-projects":
-            return 200, app.access.set_mcp_project(body.get("project"), body.get("enabled"))
+            return 200, app.access.set_mcp_project(body.get("project"), body.get("enabled"),
+                                                   body.get("description"))
         if method == "POST" and path == "/api/projects":
             return 200, app.access.create_project(body.get("name"), body.get("description", ""),
                                                   body.get("color", ""))

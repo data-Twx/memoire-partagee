@@ -1,0 +1,12 @@
+# Nettoyage récurrent des mémoires (modèle, NON installé automatiquement).
+# Installation manuelle, utilisateur seulement :
+#   cp packaging/memoire-cleanup.{service,timer} ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now memoire-cleanup.timer
+# Remplacer CHEMIN_DU_PROJET. Sans --hard : désactivation des expirées seulement.
+# Ajouter --hard seulement après validation : suppression définitive des entrées oubliées.
+[Unit]
+Description=Mémoire partagée : nettoyage périodique (entrées expirées et oubliées)
+
+[Service]
+Type=oneshot
+ExecStart=CHEMIN_DU_PROJET/.venv/bin/python CHEMIN_DU_PROJET/memoire.py cleanup --forgotten-days 90 --apply --backup-dir %h/.local/share/opencode/backups_nettoyage

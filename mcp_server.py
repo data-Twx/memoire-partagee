@@ -24,7 +24,8 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
 from memoire import __version__
-from memoire.access import read_mcp_projects
+from memoire.access import (AccessRegistry, project_mentions, read_mcp_project_details,
+                            read_mcp_projects, resolve_project, same_project, short_name)
 from memoire.audit import AuditError, AuditLog
 from memoire.key import read_encryption_key
 from memoire.store import DEFAULT_DB_PATH, MemoryStore
@@ -39,7 +40,8 @@ Règles d'usage :
 6. La mémoire est indicative : vérifie dans les fichiers/le code avant de t'en servir comme vérité absolue.
 7. MOTD permanent (affiché en tête de chaque memory_context) : ne consigne JAMAIS les confirmations ni les affirmations de Julien (ex. « oui », « ok », « confirmé », « validé », « parfait », « bien joué », « continue ») — ce sont des réponses redondantes, pas des faits. Seules les décisions, consignes ou informations nouvelles sont mémorisées.
 8. Le serveur est verrouillé sur son projet. Lecture globale, écriture globale administrative et opérations destructives nécessitent chacune les options de lancement appropriées.
-9. Pour corriger un fait existant, utilise memory_update(entry_id=...) plutôt que de recréer une entrée (historique conservé). Utilise key pour les faits stables à mettre à jour, pinned pour les faits prioritaires, ttl_days pour une expiration, memory_stage pour enregistrer plusieurs faits d'un coup et memory_related pour explorer les faits liés par tags."""
+9. Pour corriger un fait existant, utilise memory_update(entry_id=...) plutôt que de recréer une entrée (historique conservé). Utilise key pour les faits stables à mettre à jour, pinned pour les faits prioritaires, ttl_days pour une expiration, memory_stage pour enregistrer plusieurs faits d'un coup et memory_related pour explorer les faits liés par tags.
+10. project accepte aussi bien le nom court (« ComputeEverywhere ») que le chemin complet, avec le même résultat. project vide = projet par défaut du serveur. Appelle memory_projects pour connaître les projets accessibles ; si le fait concerne un autre projet que le projet par défaut, passe project explicitement, sinon l'entrée est rangée sous le projet par défaut."""
 
 EMPTY_CHECKPOINT = {"version": 1, "count": 0, "max_id": 0,
                     "sha256": hashlib.sha256(b"").hexdigest()}
@@ -89,7 +91,8 @@ def build_server(db_path: str | os.PathLike | None = None, default_project: str 
                   encryption_key: bytes | None = None, secure_pilot: bool = False,
                   trusted_checkpoint_file: str | os.PathLike | None = None,
                   pilot_bootstrap: bool = False,
-                  access_db_path: str | os.PathLike | None = None) -> FastMCP:
+                  access_db_path: str | os.PathLike | None = None,
+                  project_check: str | None = None) -> FastMCP:
     if secure_pilot:
         raise ValueError(PILOT_UNAVAILABLE)
     elif trusted_checkpoint_file is not None or pilot_bootstrap:
@@ -289,15 +292,75 @@ def build_server(db_path: str | os.PathLike | None = None, default_project: str 
     if secure_pilot and audit_log is not None:
         audit = AuditLog(audit_log)
 
+    def register_project(project: str) -> None:
+        """Ajoute au registre un projet nouveau (idempotent). Une erreur ne bloque jamais l'enregistrement."""
+        if secure_pilot or not project or not project.strip():
+            return
+        try:
+            AccessRegistry(access_db_path).ensure_project(project)
+        except Exception as exc:  # noqa: BLE001 - le registre est secondaire pour la sauvegarde
+            print(f"Registre projet non mis à jour : {type(exc).__name__}", file=sys.stderr)
+
     def checked_project(project: str) -> str:
         requested = project.strip()
         if not requested or requested == locked_project:
             return locked_project
-        # Projets activés depuis le tableau de bord (registre), relus à chaque appel.
+        # Nom court ou chemin complet : même résultat. Projets activés relus à chaque appel.
         # Hors secure-pilot uniquement ; en cas d'erreur de lecture, aucun projet n'est ajouté.
-        if not secure_pilot and requested in read_mcp_projects(access_db_path):
-            return requested
-        raise ValueError("Projet hors du périmètre du serveur.")
+        allowed = set() if secure_pilot else set(read_mcp_projects(access_db_path))
+        allowed.add(locked_project)
+        resolved = resolve_project(requested, allowed)
+        if resolved is None:
+            if sum(1 for k in allowed if same_project(requested, k)) > 1:
+                raise ValueError("Nom de projet ambigu : précisez le chemin complet.")
+            raise ValueError("Projet hors du périmètre du serveur.")
+        return resolved
+
+    project_check_mode = (project_check or os.environ.get("MEMOIRE_PROJECT_CHECK") or "warn").strip().lower()
+    if project_check_mode not in ("warn", "strict", "off"):
+        project_check_mode = "warn"
+
+    def _tags_text(tags: object) -> str:
+        if isinstance(tags, str):
+            return tags
+        if isinstance(tags, (list, tuple)):
+            return " ".join(t for t in tags if isinstance(t, str))
+        return ""
+
+    def project_hint(requested: str, checked: str, *texts: str) -> dict | None:
+        """Signale un contenu qui cite un autre projet activé alors que le projet par défaut est utilisé.
+
+        Mode `warn` (défaut) : l'entrée est enregistrée, la réponse porte un avertissement.
+        Mode `strict` : refus avant enregistrement. Mode `off` : aucun contrôle.
+        """
+        if requested.strip() or project_check_mode == "off":
+            return None
+        allowed = set() if secure_pilot else set(read_mcp_projects(access_db_path))
+        allowed.add(locked_project)
+        text = "\n".join(t for t in texts if isinstance(t, str) and t)
+        others = project_mentions(text, allowed, exclude=checked)
+        if not others:
+            return None
+        names = ", ".join(short_name(p) for p in others)
+        message = (f"Le contenu cite aussi {names} mais l'entrée est rangée sous {checked} : "
+                   f"passe project= pour la ranger dans l'autre projet.")
+        if project_check_mode == "strict":
+            raise ValueError(message)
+        return {"warning": message, "suggested_projects": others}
+
+    @mcp.tool()
+    def memory_projects() -> dict:
+        """Liste les projets accessibles depuis ce serveur : chemin complet, nom court, description.
+        `project` accepte indifféremment le nom court ou le chemin complet ; vide = projet par défaut."""
+        default = locked_project
+        items = [{"project": default, "name": short_name(default), "description": "", "default": True}]
+        seen = {default}
+        if not secure_pilot:
+            for item in read_mcp_project_details(access_db_path):
+                if item["project"] not in seen:
+                    items.append({**item, "default": False})
+                    seen.add(item["project"])
+        return {"default": default, "projects": items}
 
     @mcp.tool()
     def memory_context(query: str = "", project: str = "", limit: int = 8, max_chars: int = 4000) -> str:
@@ -316,15 +379,26 @@ def build_server(db_path: str | os.PathLike | None = None, default_project: str 
         """Enregistre un fait durable (dédupliqué par contenu, ou mis à jour par `key`).
         scope: project|global ; kind: note|decision|convention|interface|test|piege|mission|spec|playbook|precedent|preference|handoff ;
         key: clé stable réutilisée pour mettre à jour ; pinned: prioritaire ; ttl_days: expiration en jours (0 = sans) ;
-        true_since: date ISO de validité. Refuse les contenus qui ressemblent à des secrets."""
+        true_since: date ISO de validité. Refuse les contenus qui ressemblent à des secrets.
+        project: nom court ou chemin complet (même résultat) ; vide = projet par défaut (voir memory_projects).
+        Si `project` est vide et que le contenu cite un autre projet activé, la réponse porte un
+        avertissement (ou l'appel est refusé en mode strict)."""
         try:
             checked = checked_project(project)
-            if (scope or "project").strip().lower() == "global" and not admin_global_write:
+            scope_norm = (scope or "project").strip().lower()
+            if scope_norm == "global" and not admin_global_write:
                 raise ValueError("Écriture globale réservée au mode administratif explicite.")
+            hint = None if scope_norm == "global" else project_hint(
+                project, checked, content, summary, key, _tags_text(tags))
             rec = store.save(content, summary=summary, tags=tags, scope=scope, project=checked,
                              source=source, kind=kind, importance=importance, key=key,
                              pinned=pinned, ttl_days=ttl_days, true_since=true_since)
-            return {"ok": True, **rec}
+            if scope_norm != "global":
+                register_project(checked)
+            result = {"ok": True, **rec}
+            if hint:
+                result.update(hint)
+            return result
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -402,10 +476,12 @@ def build_server(db_path: str | os.PathLike | None = None, default_project: str 
     @mcp.tool()
     def memory_stage(facts: list[dict], scope: str = "project", project: str = "",
                      source: str = "") -> dict:
-        """Enregistre un lot de 1 à 20 faits (mêmes champs que memory_save par élément)."""
+        """Enregistre un lot de 1 à 20 faits (mêmes champs que memory_save par élément).
+        Le contrôle de cohérence de projet (avertissement ou refus) s'applique à chaque fait."""
         try:
             checked = checked_project(project)
-            if (scope or "project").strip().lower() == "global" and not admin_global_write:
+            scope_norm = (scope or "project").strip().lower()
+            if scope_norm == "global" and not admin_global_write:
                 raise ValueError("Écriture globale réservée au mode administratif explicite.")
             if not isinstance(facts, list) or not (1 <= len(facts) <= 20):
                 raise ValueError("facts doit contenir 1 à 20 éléments.")
@@ -423,6 +499,9 @@ def build_server(db_path: str | os.PathLike | None = None, default_project: str 
                     results.append({"index": index, "ok": False, "error": "tags invalides."})
                     continue
                 try:
+                    hint = None if scope_norm == "global" else project_hint(
+                        project, checked, content, str(fact.get("summary") or ""),
+                        str(fact.get("key") or ""), _tags_text(tags))
                     rec = store.save(
                         content, summary=str(fact.get("summary") or ""), tags=tags, scope=scope,
                         project=checked, source=str(fact.get("source") or source),
@@ -431,7 +510,12 @@ def build_server(db_path: str | os.PathLike | None = None, default_project: str 
                         ttl_days=fact.get("ttl_days"),
                         true_since=str(fact.get("true_since") or ""),
                     )
-                    results.append({"index": index, "ok": True, "ref": rec["ref"], "entry": rec})
+                    if scope_norm != "global":
+                        register_project(checked)
+                    entry = {"index": index, "ok": True, "ref": rec["ref"], "entry": rec}
+                    if hint:
+                        entry.update(hint)
+                    results.append(entry)
                 except (ValueError, TypeError) as exc:
                     results.append({"index": index, "ok": False, "error": str(exc)})
             return {"count": len(results),
@@ -510,6 +594,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio", help="Transport MCP (défaut : stdio)")
     parser.add_argument("--host", default="127.0.0.1", help="Hôte pour streamable-http (défaut : 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Port pour streamable-http (défaut : 8765)")
+    parser.add_argument("--project-check", choices=["warn", "strict", "off"], default=None,
+                        help="Contrôle de cohérence projet à l'écriture : warn (défaut), strict (refus), off ; "
+                             "env MEMOIRE_PROJECT_CHECK")
     parser.add_argument("--allow-global", action="store_true", help="Autoriser la lecture des mémoires globales")
     parser.add_argument("--admin-global-write", action="store_true", help="Mode administratif : autoriser les modifications globales (exige --allow-global)")
     parser.add_argument("--allow-destructive", action="store_true", help="Autoriser oubli, suppression définitive et compactage")
@@ -575,7 +662,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
     try:
         server = build_server(args.db or DEFAULT_DB_PATH, default_project=default_project, host=args.host, port=args.port,
-                              access_db_path=args.access_db,
+                              access_db_path=args.access_db, project_check=args.project_check,
                               allow_global=args.allow_global, allow_destructive=args.allow_destructive,
                               admin_global_write=args.admin_global_write, audit_log=args.audit_log,
                               encryption_key=key, secure_pilot=args.secure_pilot,

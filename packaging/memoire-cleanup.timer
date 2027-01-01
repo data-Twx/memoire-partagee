@@ -1,0 +1,10 @@
+# Déclenche le nettoyage chaque jour (modèle, voir memoire-cleanup.service).
+[Unit]
+Description=Nettoyage quotidien de la mémoire partagée
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

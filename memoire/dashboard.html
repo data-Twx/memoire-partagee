@@ -190,6 +190,7 @@ footer.note{max-width:1260px;margin:0 auto;padding:0 max(3vw,16px) 36px;color:va
     <button data-view="entries">Mémoires</button>
     <button data-view="projects">Projets</button>
     <button data-view="access">Accès</button>
+    <button data-view="audit">Journal</button>
     <button data-view="help">Aide</button>
   </nav>
 </header>
@@ -307,7 +308,34 @@ function renderOverview(){
   <section class="card">
     <div class="subhead"><h2>Accès en un regard</h2><span class="muted" style="font-size:11px">${(S.access.groups||[]).length} groupe(s) · ${(S.access.projects||[]).length} projet(s)</span></div>
     ${miniMatrix()}
+  </section>
+  <section class="card">${projectsTable()}
   </section>`;
+}
+function projectsTable(){
+  const projects=S.access.projects||[], groups=S.access.groups||[];
+  const mcpOn=new Set(S.access.mcp_projects||[]);
+  const mcpDesc=Object.fromEntries((S.access.mcp_project_details||[]).map(d=>[d.name,d.description]));
+  if(!projects.length) return `<div class="empty" style="padding:22px">Aucun projet enregistré. Crée-en un dans l'onglet Projets.</div>`;
+  const rows = projects.map(p=>{
+    const granted = groups.filter(g=>g.grants && g.grants[p.id] && g.grants[p.id]!=="none");
+    const rights = granted.map(g=>`${esc(g.name)} <span class="muted">(${esc(PERM_LABELS[g.grants[p.id]])})</span>`).join("<br>") || `<span class="muted">aucun groupe</span>`;
+    const people = [...new Set(granted.flatMap(g=>g.members||[]))];
+    const desc = p.description || mcpDesc[p.name] || "";
+    return `<tr>
+      <td><span class="dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${esc(p.color||projectColor(p.name))};margin-right:6px"></span><strong>${esc(p.name)}</strong></td>
+      <td class="muted" style="font-size:12px;max-width:260px;white-space:normal">${esc(desc) || "—"}</td>
+      <td>${countForProject(p.name)}</td>
+      <td>${mcpOn.has(p.name) ? "✓ actif" : "—"}</td>
+      <td style="white-space:normal;font-size:12px">${rights}</td>
+      <td style="white-space:normal;font-size:12px">${people.length ? people.map(esc).join(", ") : `<span class="muted">—</span>`}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="subhead"><h2>Projets et participants</h2><span class="muted" style="font-size:11px">${projects.length} projet(s) enregistré(s)</span></div>
+    <div class="matrix-wrap"><table class="matrix" style="border-spacing:0">
+      <tr><th>Projet</th><th>Description</th><th>Faits</th><th>MCP</th><th>Groupes (droit)</th><th>Participants</th></tr>
+      ${rows}
+    </table></div>`;
 }
 function miniMatrix(){
   const groups=S.access.groups||[], projects=S.access.projects||[];
@@ -369,6 +397,7 @@ function renderProjects(){
   const mem=S.overview?.memory_projects||[];
   const registeredNames=new Set(reg.map(p=>p.name));
   const unregistered=mem.filter(p=>!registeredNames.has(p.project));
+  const mcpDesc=Object.fromEntries((S.access.mcp_project_details||[]).map(d=>[d.name,d.description]));
   const swatches=PALETTE.map(c=>`<button type="button" class="swatch ${S.newColor===c?'active':''}" data-color="${c}" style="background:${c}" aria-label="couleur ${c}"></button>`).join("");
   return `
   <section class="card">
@@ -384,14 +413,36 @@ function renderProjects(){
     <div class="subhead"><h2>Accès MCP</h2><span class="muted" style="font-size:11px">projets que le serveur MCP peut lire et écrire, en plus de son projet verrouillé</span></div>
     <form id="mcp-add-form" class="form-grid" style="margin-bottom:12px">
       <div class="field" style="flex:2"><label>Projet à activer (nom exact, même sans mémoire)</label><input name="project" placeholder="ex. /home/datatwix/devellopement/memoire_mcp" required maxlength="512"></div>
+      <div class="field" style="flex:2"><label>Description (facultative)</label><input name="description" placeholder="ex. Application de facturation client" maxlength="300"></div>
       <button class="btn primary" type="submit">Activer pour MCP</button>
     </form>
+    <p class="muted" style="font-size:12px;margin:-4px 0 10px">Réactiver un projet déjà activé met sa description à jour.</p>
     ${mem.length ? `<ul style="list-style:none;padding:0;margin:0">${mem.map(p=>{const on=(S.access.mcp_projects||[]).includes(p.project);return `
       <li style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0">
-        <span>${esc(p.project)} · ${p.count}</span>
-        <button class="btn small ${on?'danger':'primary'}" data-mcp-toggle="${esc(p.project)}" data-enabled="${on?'0':'1'}">${on?'Désactiver MCP':'Activer pour MCP'}</button>
-      </li>`;}).join("")}</ul>` : `<p class="muted">Aucun projet de mémoire.</p>`}
-    ${(S.access.mcp_projects||[]).filter(n=>!mem.some(p=>p.project===n)).length ? `<p class="muted" style="font-size:12px">Activés sans mémoire : ${(S.access.mcp_projects||[]).filter(n=>!mem.some(p=>p.project===n)).map(esc).join(", ")}</p>` : ""}
+        <span>${esc(p.project)} · ${p.count}${mcpDesc[p.project] ? `<br><em class="muted" style="font-size:12px">${esc(mcpDesc[p.project])}</em>` : ""}</span>
+        ${on ? `<button class="btn small danger" data-mcp-toggle="${esc(p.project)}" data-enabled="0">Désactiver MCP</button>` : `<button class="btn small primary" data-mcp-open="${esc(p.project)}">Activer pour MCP…</button>`}
+      </li>${S.mcpPanel===p.project && !on ? `
+      <li style="padding:6px 0 12px">
+        <form data-mcp-panel-form="${esc(p.project)}" class="form-grid" style="background:rgba(255,255,255,.55);border:1px solid var(--line);border-radius:12px;padding:12px">
+          <div class="field" style="flex:2"><label>Description de « ${esc(p.project)} »</label><input name="description" placeholder="à quoi sert ce projet pour le MCP ?" maxlength="300" autofocus></div>
+          <button class="btn small primary" type="submit">Activer</button>
+          <button class="btn small ghost" type="button" data-mcp-cancel="1">Annuler</button>
+        </form>
+      </li>` : ""}`;}).join("")}</ul>` : `<p class="muted">Aucun projet de mémoire.</p>`}
+    ${(S.access.mcp_projects||[]).filter(n=>!mem.some(p=>p.project===n)).length ? `<p class="muted" style="font-size:12px">Activés sans mémoire : ${(S.access.mcp_projects||[]).filter(n=>!mem.some(p=>p.project===n)).map(n=>esc(n)+(mcpDesc[n]?" (" + esc(mcpDesc[n]) + ")":"")).join(", ")}</p>` : ""}
+  </section>
+  <section class="card">
+    <div class="subhead"><h2>Nettoyage</h2><span class="muted" style="font-size:11px">simulation par défaut ; rien n'est modifié tant que tu n'appliques pas</span></div>
+    <div class="form-grid" style="margin-bottom:10px">
+      <div class="field" style="flex:none;min-width:120px"><label>Oubliées depuis (jours)</label><input id="cl-days" type="number" min="1" max="3650" value="90"></div>
+      <label class="muted" style="font-size:12px;display:flex;gap:6px;align-items:center"><input id="cl-expire" type="checkbox" checked> désactiver les expirées</label>
+      <label class="muted" style="font-size:12px;display:flex;gap:6px;align-items:center"><input id="cl-hard" type="checkbox"> supprimer définitivement les oubliées</label>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn small ghost" data-cleanup="dry">Simuler</button>
+      <button class="btn small primary" data-cleanup="apply">Appliquer (avec sauvegarde)</button>
+    </div>
+    <div id="cl-result" class="muted" style="font-size:12px;margin-top:10px"></div>
   </section>
   <section>
     <div class="subhead"><h2>Projets enregistrés</h2><span class="muted" style="font-size:11px">${reg.length} projet(s)</span></div>
@@ -417,7 +468,9 @@ function renderProjects(){
 /* ---------------- access */
 const FAQ = [
   ["À quoi sert ce dashboard ?", "C'est une vue locale de la base des mémoires : on y voit les faits enregistrés, les projets, et qui peut voir quoi. Il ne modifie pas les mémoires."],
-  ["Puis-je le modifier depuis l'interface ?", "Les mémoires sont en lecture seule. Tu peux en revanche créer des projets et des groupes, et ajuster les accès (lire, écrire, admin) dans l'onglet Accès."],
+  ["Puis-je le modifier depuis l'interface ?", "Le contenu des mémoires reste en lecture seule. Tu peux créer des projets et des groupes, ajuster les accès dans l'onglet Accès, et lancer un nettoyage depuis Projets : simulation par défaut, sauvegarde avant toute application."],
+  ["Où voir ce qui a été fait ?", "L'onglet Journal liste les actions (création, nettoyage, oubli), avec date, résultat et identifiant, jamais le contenu."],
+  ["Le nettoyage supprime-t-il tout ?", "Non. Les expirées sont seulement désactivées. Les oubliées ne sont supprimées que si tu coches la suppression définitive et confirmes ; une sauvegarde est faite avant."],
   ["Comment le lancer ?", "Il démarre avec le serveur MCP sur http://127.0.0.1:8787, sans ouvrir de fenêtre. Pour l'ouvrir, utilise le lanceur « Mémoire partagée — Dashboard » dans le menu Accessoires, ou exécute « dashboard.py --open-browser »."],
   ["Puis-je y accéder depuis une autre machine ?", "Non, et c'est volontaire : il n'écoute que sur 127.0.0.1 et n'a pas d'authentification réseau. Ne l'expose pas sur le réseau."],
   ["Les projets et groupes protègent-ils les données ?", "Ce sont des règles de visibilité locale, pas une authentification. Elles ne remplacent pas un contrôle d'accès réel."],
@@ -547,8 +600,36 @@ function render(){
   else if(S.view==="entries"){ v.innerHTML=renderEntriesShell(); renderEntryList(); bindSearch(); }
   else if(S.view==="projects") v.innerHTML=renderProjects();
   else if(S.view==="access") v.innerHTML=renderAccess();
+  else if(S.view==="audit") v.innerHTML=renderAudit();
   else if(S.view==="help") v.innerHTML=renderHelp();
   if(S.entry) renderDrawer();
+}
+function renderAudit(){
+  const rows=S.audit||[];
+  return `<section class="card">
+    <div class="subhead"><h2>Journal</h2><span class="muted" style="font-size:11px">${rows.length} événement(s) récent(s) · identifiants et actions, sans contenu</span></div>
+    ${rows.length ? `<div class="matrix-wrap"><table class="matrix" style="border-spacing:0">
+      <tr><th>#</th><th>Date (UTC)</th><th>Action</th><th>Résultat</th><th>Entrée</th><th>Portée</th></tr>
+      ${rows.map(r=>`<tr><td>${esc(r.id)}</td><td>${esc(r.timestamp)}</td><td>${esc(r.action)}</td><td>${esc(r.result)}</td><td>${esc(r.entry_id ?? "—")}</td><td>${esc(r.scope ?? "—")}</td></tr>`).join("")}
+    </table></div>` : `<div class="empty">Aucun événement.</div>`}
+  </section>`;
+}
+async function loadAudit(){
+  S.audit = await api("GET","/api/audit?limit=200");
+}
+async function performCleanup(mode){
+  const days=Number($("#cl-days").value);
+  const expire=$("#cl-expire").checked;
+  const hard=$("#cl-hard").checked;
+  const apply = mode === "apply";
+  if(apply && hard && !confirm("Supprimer DÉFINITIVEMENT les mémoires oubliées depuis plus de "+days+" jours ? Une sauvegarde sera faite avant.")) return;
+  try{
+    const r=await api("POST","/api/cleanup",{forgotten_days:days, expire, apply, hard: apply && hard, confirm_hard: apply && hard});
+    $("#cl-result").textContent = (r.dry_run ? "Simulation : " : "Appliqué : ") +
+      r.expired+" expirée(s)"+(r.dry_run?"":" désactivée(s)")+" · "+r.forgotten+" oubliée(s) avant le "+r.cutoff.slice(0,10)+
+      (r.dry_run ? "" : " · "+r.deleted+" supprimée(s)") + (r.backup ? " · sauvegarde : "+r.backup : "");
+    if(apply) await refresh();
+  }catch(e){ toast(e.message); }
 }
 function bindSearch(){
   const q=$("#q"); if(!q) return;
@@ -614,9 +695,10 @@ async function openEntry(id){
   catch(e){ toast(e.message); }
 }
 document.addEventListener("click", async (ev)=>{
-  const t = ev.target.closest("[data-view],[data-project],[data-entry],[data-filter-project],[data-color],[data-delete-project],[data-register-project],[data-open-project],[data-select-group],[data-delete-group],[data-remove-member],[data-grant-group]");
+  const t = ev.target.closest("[data-view],[data-project],[data-entry],[data-filter-project],[data-color],[data-delete-project],[data-register-project],[data-open-project],[data-select-group],[data-delete-group],[data-remove-member],[data-grant-group],[data-cleanup],[data-mcp-open],[data-mcp-cancel]");
   if(!t) return;
-  if(t.dataset.view){ S.view=t.dataset.view; S.entry=null; closeDrawer(); try{ if(S.view==="entries") await loadList(); if(S.view==="access") await loadGroupPreview(); render(); }catch(e){ toast(e.message); } return; }
+  if(t.dataset.cleanup){ performCleanup(t.dataset.cleanup); return; }
+  if(t.dataset.view){ S.view=t.dataset.view; S.entry=null; closeDrawer(); try{ if(S.view==="entries") await loadList(); if(S.view==="access") await loadGroupPreview(); if(S.view==="audit") await loadAudit(); render(); }catch(e){ toast(e.message); } return; }
   if(t.dataset.project !== undefined && t.dataset.view === undefined && t.closest(".constellation, .legend")){
     S.filters.project = t.dataset.project; S.view="entries"; try{ await loadList(); render(); }catch(e){ toast(e.message); } return;
   }
@@ -626,6 +708,8 @@ document.addEventListener("click", async (ev)=>{
   if(t.dataset.entry !== undefined){ openEntry(t.dataset.entry); return; }
   if(t.dataset.color){ S.newColor=t.dataset.color; document.querySelectorAll("[data-color]").forEach(b=>b.classList.toggle("active", b.dataset.color===S.newColor)); return; }
   if(t.dataset.deleteProject){ if(!confirm("Supprimer ce projet et ses autorisations ?")) return; try{ await api("DELETE","/api/projects/"+encodeURIComponent(t.dataset.deleteProject)); await refresh(); }catch(e){ toast(e.message); } return; }
+  if(t.dataset.mcpOpen){ S.mcpPanel=t.dataset.mcpOpen; render(); return; }
+  if(t.dataset.mcpCancel){ S.mcpPanel=null; render(); return; }
   if(t.dataset.mcpToggle){ try{ await api("POST","/api/mcp-projects",{project:t.dataset.mcpToggle, enabled:t.dataset.enabled==="1"}); await refresh(); toast(t.dataset.enabled==="1" ? "Projet activé pour MCP." : "Projet désactivé pour MCP."); }catch(e){ toast(e.message); } return; }
   if(t.dataset.registerProject){ try{ await api("POST","/api/projects",{name:t.dataset.registerProject, description:""}); await refresh(); }catch(e){ toast(e.message); } return; }
   if(t.dataset.openProject){ S.filters={project:t.dataset.openProject, kind:"", q:""}; S.view="entries"; try{ await loadList(); render(); }catch(e){ toast(e.message); } return; }
@@ -642,11 +726,21 @@ document.addEventListener("click", async (ev)=>{
 });
 document.addEventListener("submit", async (ev)=>{
   const form=ev.target;
+  if(form.dataset.mcpPanelForm){
+    ev.preventDefault();
+    const project = form.dataset.mcpPanelForm;
+    const description = String(new FormData(form).get("description")||"").trim();
+    try { await api("POST","/api/mcp-projects",{project, enabled:true, description}); S.mcpPanel=null; await refresh(); toast("Projet activé pour MCP."); }
+    catch(e){ toast(e.message); }
+    return;
+  }
   if(form.id==="mcp-add-form"){
     ev.preventDefault();
-    const project = String(new FormData(form).get("project")||"").trim();
+    const fd = new FormData(form);
+    const project = String(fd.get("project")||"").trim();
+    const description = String(fd.get("description")||"").trim();
     if(!project) return;
-    try { await api("POST","/api/mcp-projects",{project, enabled:true}); form.reset(); await refresh(); toast("Projet activé pour MCP."); }
+    try { await api("POST","/api/mcp-projects",{project, enabled:true, description}); form.reset(); await refresh(); toast("Projet activé pour MCP."); }
     catch(e){ toast(e.message); }
     return;
   }

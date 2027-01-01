@@ -23,6 +23,88 @@ DEFAULT_ACCESS_DB = Path(
 PERMISSIONS = ("none", "read", "write", "admin")
 
 
+def same_project(a: str, b: str) -> bool:
+    """Même projet ? Insensible à la casse ; « ComputeEverywhere » correspond à « /chemin/ComputeEverywhere »."""
+    la, lb = a.strip().casefold(), b.strip().casefold()
+    if la == lb:
+        return True
+
+    def base(value: str) -> str:
+        return value.rstrip("/").rsplit("/", 1)[-1]
+
+    a_is_path, b_is_path = "/" in la, "/" in lb
+    if a_is_path and not b_is_path:
+        return base(la) == lb
+    if b_is_path and not a_is_path:
+        return base(lb) == la
+    return False
+
+
+def short_name(project: str) -> str:
+    """Nom court d'un projet : dernier segment du chemin (ou le nom tel quel)."""
+    return str(project).strip().rstrip("/").rsplit("/", 1)[-1]
+
+
+def resolve_project(requested: str, known: Any) -> str | None:
+    """Retrouve le projet exact à partir d'un nom complet ou d'un nom court.
+
+    Le nom exact gagne. Sinon, un nom court correspond au dernier segment d'un chemin connu
+    (insensible à la casse). Plusieurs correspondances = ambiguïté : None (refus).
+    """
+    known = list(known)
+    if requested in known:
+        return requested
+    matches = [k for k in known if same_project(requested, k)]
+    return matches[0] if len(matches) == 1 else None
+
+
+MENTION_MIN_NAME = 6
+
+
+def project_mentions(text: str, known: Any, exclude: str = "") -> list[str]:
+    """Projets connus (autres que `exclude`) cités dans le texte : chemin complet ou nom court distinctif.
+
+    Un nom court n'est retenu que s'il est assez long (>= MENTION_MIN_NAME) et délimité, pour éviter
+    les faux positifs sur des noms génériques (« local », « demo »).
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+    low = text.casefold()
+    found = []
+    for path in sorted(set(known)):
+        if not path or path == exclude:
+            continue
+        if path.casefold() in low:
+            found.append(path)
+            continue
+        name = short_name(path).casefold()
+        if len(name) >= MENTION_MIN_NAME and re.search(
+                rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", low):
+            found.append(path)
+    return found
+
+
+def read_mcp_project_details(db_path: str | Path | None = None) -> list[dict[str, str]]:
+    """Lecture seule des projets activés pour MCP (chemin, nom court, description). Échec = liste vide."""
+    path = Path(db_path).expanduser() if db_path else DEFAULT_ACCESS_DB
+    try:
+        if not path.is_file():
+            return []
+        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    except (OSError, sqlite3.Error):
+        return []
+    try:
+        cols = {row[1] for row in con.execute("PRAGMA table_info(mcp_projects)")}
+        query = ("SELECT name, description FROM mcp_projects ORDER BY name"
+                 if "description" in cols else "SELECT name, '' FROM mcp_projects ORDER BY name")
+        return [{"project": name, "name": short_name(name), "description": description or ""}
+                for name, description in con.execute(query)]
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+
 def read_mcp_projects(db_path: str | Path | None = None) -> frozenset[str]:
     """Lecture seule des projets activés pour MCP. Ne crée jamais de fichier ; échec = aucun projet."""
     path = Path(db_path).expanduser() if db_path else DEFAULT_ACCESS_DB
@@ -132,7 +214,8 @@ class AccessRegistry:
                 );
                 CREATE TABLE IF NOT EXISTS mcp_projects (
                     name TEXT PRIMARY KEY,
-                    enabled_at TEXT NOT NULL
+                    enabled_at TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT ''
                 );
             """)
         try:
@@ -163,31 +246,79 @@ class AccessRegistry:
             }
             group["member_count"] = len(group["members"])
         return {"projects": projects, "groups": groups, "grants": grants,
-                "mcp_projects": self.mcp_projects()}
+                "mcp_projects": self.mcp_projects(),
+                "mcp_project_details": self.mcp_project_details()}
 
     # ------------------------------------------------------------------ projects
     def _project_row(self, con: sqlite3.Connection, project_id: str) -> sqlite3.Row | None:
         return con.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+
+    @staticmethod
+    def _ensure_mcp_description_column(con: sqlite3.Connection) -> None:
+        """Migration douce : anciennes bases sans colonne description."""
+        columns = {row[1] for row in con.execute("PRAGMA table_info(mcp_projects)")}
+        if "description" not in columns:
+            con.execute("ALTER TABLE mcp_projects ADD COLUMN description TEXT NOT NULL DEFAULT ''")
 
     def mcp_projects(self) -> list[str]:
         """Projets (noms exacts des mémoires) que le serveur MCP peut utiliser en plus de son projet verrouillé."""
         with self._tx() as con:
             return [row[0] for row in con.execute("SELECT name FROM mcp_projects ORDER BY name")]
 
-    def set_mcp_project(self, name: Any, enabled: Any) -> dict[str, Any]:
-        """Active ou désactive un projet pour le serveur MCP. Effet immédiat, sans redémarrage."""
+    def mcp_project_details(self) -> list[dict[str, Any]]:
+        """Projets activés pour MCP, avec leur description."""
+        with self._tx() as con:
+            self._ensure_mcp_description_column(con)
+            return [{"name": row[0], "description": row[1], "enabled_at": row[2]}
+                    for row in con.execute(
+                        "SELECT name, description, enabled_at FROM mcp_projects ORDER BY name")]
+
+    def set_mcp_project(self, name: Any, enabled: Any, description: Any = None) -> dict[str, Any]:
+        """Active ou désactive un projet pour le serveur MCP. Effet immédiat, sans redémarrage.
+
+        description : facultative. Si absente (None), une description existante est conservée.
+        """
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 512:
             raise ValueError("Nom de projet MCP invalide.")
         if type(enabled) is not bool:
             raise ValueError("Indicateur invalide.")
+        if description is not None and (not isinstance(description, str) or len(description) > 300
+                                        or any(ord(ch) < 32 and ch not in "\t" for ch in description)):
+            raise ValueError("Description invalide (300 caractères max, sans contrôle).")
         name = name.strip()
+        description = description.strip() if description is not None else None
         with self._tx() as con:
+            self._ensure_mcp_description_column(con)
             if enabled:
-                con.execute("INSERT OR REPLACE INTO mcp_projects(name, enabled_at) VALUES (?,?)",
-                            (name, now_utc()))
+                con.execute(
+                    "INSERT INTO mcp_projects(name, enabled_at, description) VALUES (?,?,?) "
+                    "ON CONFLICT(name) DO UPDATE SET description = COALESCE(?, mcp_projects.description)",
+                    (name, now_utc(), description or "", description))
             else:
                 con.execute("DELETE FROM mcp_projects WHERE name = ?", (name,))
-        return {"mcp_projects": self.mcp_projects()}
+        if enabled and description:
+            # Le projet apparaît dans le registre, et sa description y est reprise si elle est vide.
+            self.ensure_project(name)
+            with self._tx() as con:
+                con.execute("UPDATE projects SET description = ? WHERE lower(name) = lower(?) AND description = ''",
+                            (description, name))
+        return {"mcp_projects": self.mcp_projects(), "mcp_project_details": self.mcp_project_details()}
+
+    def ensure_project(self, name: Any) -> bool:
+        """Enregistre le projet s'il n'existe pas encore (sans tenir compte de la casse). Idempotent.
+
+        Retourne True si un projet a été créé. Un nom invalide (trop long, contrôle) n'est pas enregistré.
+        """
+        try:
+            name = _validate_name(name, "projet")
+        except ValueError:
+            return False
+        with self._tx() as con:
+            existing = [row[0] for row in con.execute("SELECT name FROM projects")]
+        if any(same_project(name, other) for other in existing):
+            return False
+        self.create_project(name)
+        return True
 
     def create_project(self, name: Any, description: Any = "", color: Any = "") -> dict[str, Any]:
         name = _validate_name(name, "projet")

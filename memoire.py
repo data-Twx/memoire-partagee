@@ -101,6 +101,16 @@ def main(argv: list[str] | None = None) -> int:
     p_forget.add_argument("entry_id")
     p_forget.add_argument("--hard", action="store_true")
 
+    p_clean = sub.add_parser("cleanup", help="Nettoyage en jours (simulation par défaut ; --apply pour agir)")
+    p_clean.add_argument("--forgotten-days", type=int, required=True,
+                         help="Entrées oubliées depuis plus de N jours (1 à 3650)")
+    p_clean.add_argument("--no-expire", action="store_true", help="Ne pas désactiver les entrées expirées")
+    p_clean.add_argument("--apply", action="store_true", help="Appliquer (sauvegarde préalable obligatoire)")
+    p_clean.add_argument("--hard", action="store_true",
+                         help="Supprimer définitivement les entrées oubliées (exige --apply)")
+    p_clean.add_argument("--backup-dir", default=None,
+                         help="Dossier privé des sauvegardes avant --apply (ex. ~/.local/share/opencode/backups)")
+
     p_get = sub.add_parser("get", help="Lire une entrée complète")
     p_get.add_argument("entry_id")
 
@@ -191,6 +201,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Projets : {st['by_project']}")
                 if "integrity" in st:
                     print(f"Intégrité : {st['integrity']}")
+            return 0
+        if args.cmd == "cleanup":
+            from memoire.cleanup import run_cleanup
+            res = run_cleanup(store, forgotten_days=args.forgotten_days, expire=not args.no_expire,
+                              apply=args.apply, hard=args.hard, backup_dir=args.backup_dir)
+            print(json.dumps(res, ensure_ascii=False))
             return 0
         if args.cmd == "forget":
             res = store.forget(args.entry_id, project=project, hard=args.hard)

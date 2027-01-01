@@ -102,7 +102,7 @@ class MultiProjectDashboardTests(unittest.TestCase):
         html = (ROOT / "memoire" / "dashboard.html").read_text(encoding="utf-8")
         self.assertIn('id="mcp-add-form"', html)
         self.assertIn('form.id==="mcp-add-form"', html)
-        self.assertIn('"/api/mcp-projects",{project, enabled:true}', html)
+        self.assertIn('"/api/mcp-projects",{project, enabled:true, description}', html)
 
 
 if __name__ == "__main__":

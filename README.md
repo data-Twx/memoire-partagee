@@ -33,7 +33,7 @@ Une **vraie mémoire long terme partagée** entre sessions et agents OpenCode (e
 - **Dédoublonnage** par hash de contenu (renforcer une entrée existante ajoute tags/importance sans doublon).
 - **Garde-fous** : détection heuristique incomplète de secrets et de données
   personnelles ; aucun filtre ne garantit leur absence.
-- **Outils MCP** : `memory_context`, `memory_save`, `memory_search`, `memory_recent`, `memory_get`, `memory_forget`, `memory_stats`.
+- **Outils MCP** : `memory_context`, `memory_save`, `memory_search`, `memory_recent`, `memory_get`, `memory_forget`, `memory_stats`, `memory_projects`.
 - **MOTD permanent** : chaque `memory_context` commence par un **MOTD** (message du jour permanent) pour cadrer l'usage de la mémoire. MOTD par défaut : *« Ne consigne jamais les confirmations ni les affirmations de Julien (ex. « oui », « ok », « confirmé », « validé », « parfait », « bien joué », « continue ») : ce sont des réponses redondantes, pas des faits. Ne mémorise que les décisions, consignes ou informations nouvelles. »* — modifiable avec `memoire.py motd --set "..."` (stocké dans la table `meta` de la base partagée).
 
 Exemple de gain observé sur un texte répétitif : **5 221 octets de JSON → 266 octets stockés** (zlib, ~19×) ; sur des contenus plus longs, LZMA prend souvent le relais. `stats` affiche le ratio exact, la taille de la base et la répartition par mode.
@@ -123,10 +123,28 @@ Projet par défaut : `--project`, sinon `MEMOIRE_PROJET`, sinon le dossier coura
 - **Config globale** : ajouter le bloc `mcp` dans `~/.config/opencode/opencode.json` (ou la config racine de ton installation OpenCode).
 - **Config d'un projet** : copier le bloc dans `opencode.json` à la racine du projet, idéalement en ajoutant `"--project", "/chemin/du/projet"` à la commande (ou en définissant `MEMOIRE_PROJET` dans `environment`).
 - **Défaut** : si `--project` n'est pas fourni et que `MEMOIRE_PROJET` est vide, le serveur utilise **le dossier courant du processus MCP** (souvent la racine du projet) comme projet par défaut. Les outils acceptent aussi un paramètre `project` explicite.
+- **Nom court ou chemin complet** : `project="ComputeEverywhere"` et
+  `project="/chemin/ComputeEverywhere"` désignent le même projet. Un nom court
+  ambigu (deux projets activés de même dernier segment) est refusé. `memory_projects`
+  liste les projets accessibles (chemin, nom court, description, défaut).
+- **Contrôle de cohérence à l'écriture** : quand `project` est vide (projet par
+  défaut utilisé) et que le contenu cite un autre projet activé, `memory_save` /
+  `memory_stage` répondent avec `warning` et `suggested_projects`. Le mode
+  `strict` refuse l'écriture avant enregistrement ; `off` désactive le contrôle.
+  Réglage : `--project-check warn|strict|off` ou `MEMOIRE_PROJECT_CHECK` (défaut `warn`).
+  **Limite : un nom court de moins de 6 caractères (par ex. `local`, `demo`) n'est pas
+  reconnu comme mention dans le contenu ; le chemin complet l'est toujours.**
+- **Config d'équipe recommandée** : ne pas fixer `--project` dans une configuration
+  partagée. OpenCode lance le serveur dans le dossier de la session ; sans `--project`,
+  le projet par défaut est donc la racine du dépôt de l'utilisateur. Les écritures vers
+  un autre projet activé passent par `project=` (nom court ou chemin complet).
 - **Changement de contrat** : chaque instance MCP est verrouillée sur le projet
-  choisi au démarrage ; un autre `project` est refusé. Sans option supplémentaire,
-  les mémoires globales sont invisibles et l'oubli ainsi que le compactage sont
-  désactivés. Les signatures des outils restent inchangées.
+  choisi au démarrage ; un autre `project` est refusé, sauf les projets activés
+  pour MCP depuis le tableau de bord (registre relu à chaque appel). Sans option
+  supplémentaire, les mémoires globales sont invisibles et l'oubli ainsi que le
+  compactage sont désactivés. Les signatures des outils restent inchangées.
+- `--project-check warn|strict|off` règle le contrôle de cohérence projet à
+  l'écriture (défaut `warn`, aussi `MEMOIRE_PROJECT_CHECK`).
 - `--allow-global` active la lecture globale ; `--admin-global-write` exige aussi
   `--allow-global` et active les écritures globales. `--allow-destructive` active
   l'oubli (y compris définitif) et le compactage ; l'oubli global exige en outre
@@ -174,7 +192,8 @@ Les outils MCP ne s'utilisent pas tout seuls : ajouter cette consigne dans tes `
 | Outil | Paramètres principaux | Retour |
 | --- | --- | --- |
 | `memory_context` | `query=""`, `project=""`, `limit=8`, `max_chars=4000` | Bloc **markdown compact** (≤ `max_chars`) d'entrées pertinentes (ou récentes si `query` vide), avec `ref`, portée, date, type, tags. À injecter dans le raisonnement. |
-| `memory_save` | `content`, `summary=""`, `tags=[]`, `scope="project"`, `project=""`, `source=""`, `kind="note"`, `importance=3`, `key=""`, `pinned=null`, `ttl_days=null`, `true_since=""` | `{ok, id, ref, ..., deduplicated}` ; une `key` réutilisée met à jour la même entrée (historique conservé). Refuse certains motifs sensibles, sans garantie exhaustive. |
+| `memory_projects` | — | Projets accessibles depuis ce serveur : `{default, projects:[{project, name, description, default}]}`. |
+| `memory_save` | `content`, `summary=""`, `tags=[]`, `scope="project"`, `project=""`, `source=""`, `kind="note"`, `importance=3`, `key=""`, `pinned=null`, `ttl_days=null`, `true_since=""` | `{ok, id, ref, ..., deduplicated}` ; une `key` réutilisée met à jour la même entrée (historique conservé). Refuse certains motifs sensibles, sans garantie exhaustive. `project` accepte nom court ou chemin complet ; `warning`/`suggested_projects` si le contenu cite un autre projet activé sans `project` explicite. |
 | `memory_update` | `entry_id`, `content=null`, `summary=null`, `tags=[]`, `kind=""`, `importance=0`, `pinned=null`, `true_since=null`, `ttl_days=null`, `project=""` | Corrige une entrée visible par id ; l'ancienne version est conservée dans l'historique (`history_count`). |
 | `memory_history` | `entry_id`, `project=""` | `{found, entry, versions}` : versions antérieures d'une entrée mise à jour. |
 | `memory_related` | `entity`, `hops=1` (1-3), `limit=20`, `project=""` | Entrées reliées par tags partagés à partir d'un tag, d'une clé ou d'un texte. |
