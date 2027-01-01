@@ -31,6 +31,14 @@ Les données sont compressées, **pas chiffrées**. SQLite utilise le mode WAL ;
 
    Rapporter les tests réellement exécutés et leurs limites.
 
+6. Versionner et pousser dès qu'un lot est validé (tests passés, ou limite expliquée) :
+   commit puis `git push` immédiat, sur la branche courante ou sur une nouvelle branche
+   si le lot le justifie. Ne jamais laisser un travail validé uniquement en local :
+   `/tmp` est nettoyé sans avertissement. Dépôts : `memoire_mcp` → `origin`
+   (`data-Twx/memoire-partagee`) ; `memoire_pro` (privé) → `origin`
+   (`data-Twx/memoire-pro`, branche `main`). Un travail intermédiaire durable se place
+   dans le dépôt ou une sauvegarde datée hors de `/tmp`.
+
 ## Administration des mémoires
 
 - Privilégier les outils MCP `memory_context`, `memory_search`, `memory_recent` et `memory_stats` pour une consultation ciblée. `memory_get` incrémente le compteur d'utilisation : ce n'est pas une lecture strictement sans écriture.
@@ -46,5 +54,6 @@ Les données sont compressées, **pas chiffrées**. SQLite utilise le mode WAL ;
 
 - Privilégier `stdio`. Le transport HTTP documenté n'intègre pas d'authentification : ne pas l'exposer au réseau sans demande explicite et protections adaptées. Ne pas modifier les configurations globales ou les permissions sans autorisation.
 - Préserver la confidentialité de la base, des sauvegardes et des journaux ; ne pas ajouter de base réelle, d'export privé ou de secret au dépôt.
-- Ne pas effectuer de commit, push, suppression large, réinitialisation Git ou action irréversible sans demande explicite.
+- Ne pas effectuer de suppression large, réinitialisation Git, force-push ou autre action irréversible sans demande explicite. Les commits et pushes des lots validés sont la règle habituelle (pratique 6).
+- Si un jeton GitHub est fourni hors dépôt pour créer un dépôt ou pousser, ne jamais l'afficher, le journaliser, l'écrire dans le dépôt ou l'insérer dans une URL de remote : créer le dépôt par l'API puis pousser en SSH.
 - En cas de panne MCP, signaler le diagnostic et les limites ; ne pas remplacer silencieusement le serveur ni modifier la base pour contourner le problème.
